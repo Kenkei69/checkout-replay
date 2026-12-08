@@ -1,401 +1,142 @@
-# checkout-replay
+# Checkout Replay
 
-A small local checkout app that reproduces a **duplicate order after a payment
-timeout retry**, then lets you explore the same checkout with different payment
-timing and with a fixed order handler.
+**One checkout. Two orders. The first payment finally answered.**
 
-Everything runs on this machine: SQLite through `node:sqlite`, a simulated
-payment provider, no accounts, no credentials, no real payments and no
-deployment.
+Checkout Replay is a local debugger for a checkout that retries after a payment timeout. It records the failure, lets you change the timing, and replays the original conditions against a fix. The same recording can become a regression test.
 
-## Requirements
+**TypeScript · Node.js 24+ · SQLite · Simulated payments**
 
-- **Node.js 24 or newer** (tested with **24.23.0**, the version in `engines`).
-  Node 24 provides `node:sqlite` and runs the TypeScript sources directly, so
-  there is no build step.
-- npm (installed with Node).
-- No database server, native modules, API keys or network calls.
+[Run the demo](#run-the-demo) · [Follow the incident](#the-timeout-that-kept-running) · [How replay works](#how-replay-works) · [Export a regression test](#keep-the-failure-as-a-test)
 
-If `node --version` is below 24, install a newer Node before continuing. On the
-machine where this project was built, Node is not installed system-wide: a
-project-local copy can be fetched with `bash scripts/install-node.sh` and added
-to the path (Git Bash):
+## Run the demo
 
-```sh
-export PATH="$PWD/.tools/node:$PATH"
-```
-
-On Windows PowerShell the equivalent is:
-
-```powershell
-$env:PATH = "$PWD\.tools\node;$env:PATH"
-```
-
-That `.tools/` directory is gitignored, so it exists only in the original
-workspace, not in a fresh clone.
-
-## Quick start (clean checkout)
-
-From the checkout root:
+Run these commands from the repository root with Node.js 24+ and npm.
 
 ```sh
 npm install
 npm run demo:web
 ```
 
-Then open **http://127.0.0.1:4173**.
+Open [http://127.0.0.1:4173](http://127.0.0.1:4173). The left panel pins the original checkout. The right panel shows what changes when you fork the timing or apply the fix. On first launch, the server creates the synthetic recording and test export under `.data/`.
 
-`npm install` installs only the TypeScript dev dependencies. On the first start
-with an empty `.data/` directory, the demo records the synthetic duplicate
-scenario, saves `.data/traces/duplicate.json` and writes the regression test to
-`.data/exports/`. Later starts load that recording, so the original run is
-stable between restarts.
+The demo uses a loopback server, a local SQLite database, and simulated payments. It requires zero API keys. Set `DEMO_PORT` to use a different port. Run `npm run check` for the typecheck and test suite.
 
-To use another port (for example while 4173 is already in use):
+## The timeout that kept running
+
+The customer submits one checkout. At **400 ms**, the client runs out of patience and schedules a retry. The first attempt keeps waiting for the provider. The retry finishes at **670 ms** and writes an order. Then, at **900 ms**, the first attempt finally gets a response and writes another order for the same checkout ID.
+
+```mermaid
+sequenceDiagram
+    participant C as Checkout flow
+    participant P as Simulated provider
+    participant D as SQLite
+    C->>P: 0 ms · Start attempt 1
+    Note over C: 400 ms · Client times out
+    C->>P: 550 ms · Retry with the same checkout ID
+    P-->>C: 670 ms · Attempt 2 succeeds
+    C->>D: Insert order A
+    P-->>C: 900 ms · Attempt 1 succeeds late
+    C->>D: Insert order B for the same checkout
+```
+
+Both attempts use the same checkout ID. The original handler inserts an order on every successful response, and its schema allows both inserts.
+
+## What if the first payment answered sooner?
+
+Select **Fork timing** and use **120 ms**. The first payment now answers before the 400 ms deadline, so checkout completes in one attempt. The comparison highlights the first divergence: the recording reaches a timeout, while the fork receives a payment response.
+
+## Fix the order write and keep the original timing
+
+Select **Replay with the fix**. The first response still takes 900 ms, and the retry still creates an order at 670 ms. This time SQLite enforces one order per checkout ID. When attempt 1 finally succeeds, the handler reuses the retry’s order.
+
+```mermaid
+flowchart TD
+    A["Successful payment response"] --> B["Insert with unique checkout ID"]
+    B --> C{"Order inserted?"}
+    C -->|Yes| D["Return the new order"]
+    C -->|Already exists| E["Return the existing order"]
+```
+
+| Run | Attempts | Persisted orders | Simulated charges |
+| --- | ---: | ---: | ---: |
+| Original timeout and retry | 2 | **2** | 2 |
+| Fork with the first response at 120 ms | 1 | **1** | 1 |
+| Fixed handler under the original timing | 2 | **1** | 2 |
+
+The fix makes **order creation** idempotent. Payment idempotency is outside this project’s scope, so the fixed replay still shows both simulated charges.
+
+## Keep the failure as a test
+
+Select **Export regression test** to download a Node test with the original trace embedded. The demo server also writes a runnable copy to *.data/exports/regression-duplicate.test.ts*. Keep a downloaded copy at that path so its relative imports resolve.
 
 ```sh
-DEMO_PORT=4180 npm run demo:web
-```
-
-Windows PowerShell:
-
-```powershell
-$env:DEMO_PORT = 4180
-npm run demo:web
-```
-
-The server binds `127.0.0.1` only. Stop it with `Ctrl+C`.
-
-### Verify the install
-
-```sh
-npm run check
-```
-
-This runs the strict typecheck and all 27 automated tests (checkout flow, trace
-recording, replay, fork/compare, fixed handler and the browser demo). It should
-exit 0 with `pass 27, fail 0`.
-
-## What the demo shows
-
-The page pins the original duplicate run on the left and puts the latest
-comparison beside it. Persisted orders (rows in SQLite) and simulated charges
-(provider charges) are counted separately.
-
-### 1. The original failure
-
-The `duplicate` recording has one checkout id, a 400 ms client deadline, and a
-retry that reuses the same checkout id. Attempt 1's provider response takes
-900 ms, so it arrives after the client has already given up:
-
-```
-   0 ms  attempt 1 starts and charges
- 400 ms  client timeout; retry scheduled
- 550 ms  attempt 2 starts with the same checkout id
- 670 ms  pay_002 confirms; order A is inserted
- 900 ms  pay_001 (attempt 1) finally confirms; order B is inserted
-```
-
-The handler never cancels the abandoned attempt, the insert is unconditional,
-and `orders` has no uniqueness constraint on `checkout_id`. Both rows persist.
-
-| Original duplicate run | Count |
-| --- | --- |
-| Persisted orders | **2** |
-| Simulated charges | **2** |
-| Attempts / provider calls | 2 / 2 |
-
-Both orders share the same checkout id but have different order ids and payment
-references (`pay_001`, `pay_002`).
-
-### 2. Fork timing to 120 ms
-
-In **Fork timing**, change the first payment response delay from 120 ms (the
-default) to any whole number of milliseconds. At 120 ms, attempt 1's charge
-confirms well inside the 400 ms deadline. There is no client timeout and no
-retry, so the checkout writes exactly one order and one charge:
-
-| Fork at 120 ms | Count |
-| --- | --- |
-| Persisted orders | **1** |
-| Simulated charges | **1** |
-| Attempts / provider calls | 1 / 1 |
-
-The first timeline difference against the original is `events[2]`: the original
-has `client.timeout` at 400 ms, the fork has `provider.charged` at 120 ms. The
-page highlights that row. This is a timing change only; it does not fix a late
-response that still arrives after a timeout.
-
-### 3. Replay with the fix, under the original timing
-
-**Replay with the fix** always uses the original recording and its original
-payment timing (900 ms for attempt 1, 120 ms for attempt 2), even after you fork.
-The fixed handler keeps the checkout flow but makes the order write idempotent:
-the fixed schema has a unique `checkout_id`, and a second resolution reads and
-reuses the existing order instead of inserting another.
-
-Attempt 2 still creates order A at 670 ms. At 900 ms, attempt 1's late response
-finds that order and reuses it (`order.reused`), so both charges exist but only
-one order is persisted:
-
-| Fixed handler, original timing | Count |
-| --- | --- |
-| Persisted orders | **1** |
-| Simulated charges | **2** |
-| Attempts / provider calls | 2 / 2 |
-
-The first timeline difference is `events[11]`: the original inserts a second
-order, the fix reuses the order created by the retry. Charging once (payment
-idempotency) is out of scope, so the two charges remain.
-
-### Summary
-
-| Run | Persisted orders | Simulated charges | Attempts |
-| --- | --- | --- | --- |
-| Original duplicate | 2 | 2 | 2 |
-| Fork timing to 120 ms | 1 | 1 | 1 |
-| Fix under original timing | 1 | 2 | 2 |
-
-Use **Replay with the fix** after a fork to confirm it still starts from the
-pinned original: the original panel never changes.
-
-## Why replay is reproducible
-
-Three properties make the runs repeatable and comparable:
-
-- **Virtual time.** `src/scheduler.ts` is a virtual clock. Timers are registered
-  on it and only `runUntil()` advances time; nothing sleeps on the wall clock.
-  A 900 ms provider delay is executed instantly and at exactly 900 ms, so
-  timeout and retry ordering cannot depend on machine speed.
-- **Recorded provider responses.** `ReplayPaymentProvider` in `src/replay.ts`
-  serves the provider calls from the trace instead of simulating a new provider.
-  Each call is matched by attempt number, amount and requested-at time, and its
-  recorded reference (`pay_001`, `pay_002`) is delivered at the recorded
-  `chargedAtMs`. The fix therefore sees the same slow first response as the
-  original, not a fresh 120 ms response.
-- **A fresh SQLite database per run.** Every replay, fork and fixed run creates
-  a new database file and migrates it from scratch. Final rows are read back
-  from SQLite (not from the handler's assumptions) and compared with the
-  recording. IDs that intentionally vary per run are normalized bijectively;
-  timings, event order and payment references stay exact.
-
-The demo's latest comparison is kept in server memory and resets to the baseline
-(original vs original) when the server restarts. The pinned original recording
-is the durable part.
-
-## Running the exported regression test
-
-The **Export regression test** action downloads
-`regression-duplicate.test.ts`. The server also keeps a ready-to-run copy at
-`.data/exports/regression-duplicate.test.ts` after it starts. That location is
-important: the file imports `../../src/replay.ts` and `../../src/trace.ts`, so it
-must stay two directory levels below the project root.
-
-From the project root, with the demo having run at least once (POSIX shell, Git
-Bash, macOS or Linux):
-
-```sh
-# fixed handler: passes
 node --test .data/exports/regression-duplicate.test.ts
-
-# buggy handler: fails the one-order assertion
 REPLAY_HANDLER=buggy node --test .data/exports/regression-duplicate.test.ts
 ```
 
-The same commands in **Windows PowerShell**. The buggy handler needs the
-environment variable set for the child process:
+<details>
+<summary>Windows PowerShell</summary>
 
 ```powershell
-# fixed handler: passes
 node --test .data/exports/regression-duplicate.test.ts
-
-# buggy handler: fails the one-order assertion
 $env:REPLAY_HANDLER = "buggy"
 node --test .data/exports/regression-duplicate.test.ts
 Remove-Item Env:REPLAY_HANDLER
 ```
 
-`REPLAY_HANDLER` unset (or any value other than `buggy`) runs the fixed handler.
-The fixed run prints `✔ duplicate checkout persists one order (fixed handler)`
-and exits 0. The buggy run exits 1 with:
+</details>
 
+The fixed handler passes. The buggy handler fails the same assertion with `2 !== 1`. One logical checkout must persist exactly one order.
+
+## How replay works
+
+```mermaid
+flowchart LR
+    A["Record a checkout"] --> B["Versioned JSON trace"]
+    B --> C["Replay with virtual time"]
+    C --> D["Read fresh SQLite state"]
+    D --> E["Compare and export"]
 ```
-AssertionError [ERR_ASSERTION]: one logical checkout must persist exactly one order
-2 !== 1
-```
 
-The file embeds the trace fixture, so it does not need the original JSON trace.
-It does need the project sources for the replay engine.
+The trace captures checkout inputs, provider calls and their response times, application events, database writes, and the final rows read from SQLite.
 
-### Running a downloaded copy
+- **Virtual time** drives timeouts and responses independently of machine speed. [Scheduler](src/scheduler.ts)
+- **Recorded responses** feed the actual checkout flow. Strict replay checks each provider request against the trace, including its attempt number, amount, and virtual request time. [Replay engine](src/replay.ts)
+- **Fresh SQLite state** comes from re-executing the handler. Comparison normalizes generated IDs while preserving their relationships, event order, timestamps, and payment references. [Comparison](src/compare.ts)
+- **Versioned traces** include sequence numbers so events at the same virtual millisecond retain their order. [Trace format](src/trace.ts)
 
-A browser download normally lands in `Downloads/`. To run that downloaded file
-at the documented location:
+## Explore from the terminal
+
+Run these in order to record the original, verify it, and compare both alternate runs.
 
 ```sh
-mkdir -p .data/exports
-mv ~/Downloads/regression-duplicate.test.ts .data/exports/regression-duplicate.test.ts
-node --test .data/exports/regression-duplicate.test.ts
+npm run record:duplicate
+npm run replay -- .data/traces/duplicate.json
+npm run fork -- .data/traces/duplicate.json 1 120 .data/traces/duplicate-fast.json
+npm run compare -- .data/traces/duplicate.json .data/traces/duplicate-fast.json
+npm run replay -- .data/traces/duplicate.json --handler fixed --out .data/traces/duplicate-fixed.json
+npm run compare -- .data/traces/duplicate.json .data/traces/duplicate-fixed.json
 ```
 
-On Windows PowerShell, saving the file as
-`.data\exports\regression-duplicate.test.ts` from the browser's download dialog
-achieves the same thing; or move it:
-
-```powershell
-New-Item -ItemType Directory -Force .data\exports | Out-Null
-Move-Item "$HOME\Downloads\regression-duplicate.test.ts" ".data\exports\regression-duplicate.test.ts"
-node --test .data/exports/regression-duplicate.test.ts
-```
-
-If you rename the file, update the path in the command. If you move it
-elsewhere, adjust the two relative imports to point at `src/replay.ts` and
-`src/trace.ts`.
-
-## Commands
-
-| Command | What it does |
+| Where to look | What it shows |
 | --- | --- |
-| `npm run demo:web` | Local browser demo on `http://127.0.0.1:4173` (`DEMO_PORT` to override) |
-| `npm run demo:normal` | Provider answers in time: **one** order |
-| `npm run demo:duplicate` | Timeout, retry, then the late response: **two** orders |
-| `npm run record:normal` | Record a normal run to `.data/traces/normal.json` |
-| `npm run record:duplicate` | Record a duplicate run to `.data/traces/duplicate.json` |
-| `npm run trace:validate -- <path>` | Validate a trace file at runtime |
-| `npm run replay -- <path>` | Replay a saved trace against a fresh database |
-| `npm run fork -- <path> <attempt> <delayMs> <out>` | Re-run with one attempt's provider delay changed |
-| `npm run compare -- <a> <b>` | Show the first difference, attempts, order writes and counts |
-| `npm run replay -- <path> --handler fixed --out <path>` | Fixed handler: one order per checkout, charges per attempt |
-| `npm test` | Automated checks |
-| `npm run typecheck` | Strict TypeScript, no emit |
-| `npm run check` | Typecheck + tests |
+| [Checkout flow and handlers](src/checkout.ts) | How the retry races the original attempt |
+| [SQLite schema](src/db.ts) and [repository](src/repository.ts) | How the fixed write enforces one order per checkout |
+| [Recording and scenarios](src/scenarios.ts) | How a run becomes a trace |
+| [Browser demo](src/web/) | How the pinned original and comparison are displayed |
+| [Tests](tests/) | How replay, fork, and exported test behavior are verified |
+| [Project status](PROJECT_STATUS.md) | Build phases, design decisions, and verification history |
 
-Every demo invocation writes a new database file
-(`.data/<scenario>-<timestamp>-<pid>.sqlite`) and prints the virtual timeline,
-attempts, provider charges and the orders found for the checkout id. Expected
-order counts are never passed into the scenario; the CLI and tests read whatever
-the flow wrote.
+<details>
+<summary>Optional local Node setup</summary>
 
-Sample duplicate output:
+If Node.js 24+ is unavailable on your PATH, use the included installer from a Bash shell.
 
-```
-    0ms  checkout.created     checkout chk_6fa4fe0d7775 for 2400
-    0ms  attempt.started      attempt 1 charges 2400
-  400ms  client.timeout       no response within 400ms; scheduling a retry ...
-  550ms  retry.started        attempt 2 reuses checkout chk_6fa4fe0d7775
-  550ms  attempt.started      attempt 2 charges 2400
-  670ms  provider.charged     pay_002 captured for attempt 2 after 120ms
-  670ms  order.created        ord_53e527faa24c from attempt 2
-  670ms  checkout.completed   client settled on attempt 2
-  900ms  provider.charged     pay_001 captured for attempt 1 after 900ms
-  900ms  order.created        ord_ba5fc5a763a1 from attempt 1 (late duplicate)
+```sh
+bash scripts/install-node.sh
+export PATH="$PWD/.tools/node:$PATH"
 ```
 
-## The two recorded scenarios
+For PowerShell, after installing with the Bash script, use `$env:PATH = "$PWD\.tools\node;$env:PATH"`.
 
-| Scenario | Provider timing | Client | Result |
-| --- | --- | --- | --- |
-| `normal` | every attempt answers in 120 ms | 400 ms deadline not reached | one order |
-| `duplicate` | attempt 1 answers at 900 ms, attempt 2 in 120 ms | attempt 1 times out at 400 ms, retries at 550 ms with the **same checkout id** | two orders for that checkout id |
-
-## Trace recording
-
-`npm run record:duplicate` runs the real checkout flow in a fresh SQLite
-database (`.data/record-<scenario>-<timestamp>-<pid>.sqlite`), waits until the
-scheduler has drained — including attempt 1's late 900 ms response — then reads
-the final rows back from SQLite and writes a validated JSON trace.
-
-The trace format is `checkout-replay.trace`, version `1`:
-
-| Section | Contents |
-| --- | --- |
-| `metadata` | `traceId`, wall-clock `recordedAt`, generator, clock description |
-| `scenario` | name, label, summary, synthetic cart `input`, logical `checkout` id, effective `settings` (400 ms timeout, 150 ms retry, 2 attempts, provider timing) |
-| `provider.calls` | each request (attempt, amount, delay, requested-at) and response (`pay_...` reference, captured-at) |
-| `events` | application boundaries, each with a monotonically increasing `seq` and a virtual `atMs` |
-| `database.writes` | journal of domain writes: `seq`, `atMs`, table, insert/update, key |
-| `database.finalState` | checkout, attempts, charges and orders **queried from SQLite** after the run |
-| `summary` | client outcome, attempt/timeout counts, provider calls, persisted order count, `duplicate` |
-
-`seq` is authoritative when timestamps tie. Timestamps are virtual milliseconds
-from checkout start; `metadata.recordedAt` is the only wall-clock value. The
-SQLite `events` table is still written for the demo timeline; the trace's events
-come from the recorder at the same call sites.
-
-Generated IDs are intentionally fresh on every run: `metadata.traceId`, the
-checkout id, attempt ids, order ids, charge ids and the database file name.
-Payment references (`pay_001`, `pay_002`), charge ids, timings, event order and
-outcomes are deterministic. `npm run trace:validate -- <path>` re-checks a file
-and exits 1 with a specific message for malformed JSON, a missing field, an
-inconsistent summary, or an unsupported format/version.
-
-Traces are local files written where you point the command (examples use the
-gitignored `.data/`). Nothing is uploaded.
-
-## How it fits together
-
-```
-checkout id (chk_...) --- attempt 1 ---> provider charge (pay_001)
-        |                      \--> client timeout at 400ms
-        |                                     |
-        +--- attempt 2 ------> provider charge (pay_002) --> order
-                                              |
-                     attempt 1 answers at 900ms --> order (duplicate)
-```
-
-- `src/scheduler.ts` — virtual clock; only `runUntil()` advances time.
-- `src/provider.ts` — simulated provider; its behaviour decides each delay and
-  records every charge against the checkout id.
-- `src/checkout.ts` — client flow (one checkout id, timeout, retry with the same
-  id), `createBuggyHandler` and `createFixedHandler`.
-- `src/repository.ts` / `src/db.ts` — SQLite schema and queries. `orders` has no
-  `UNIQUE(checkout_id)` in the buggy schema; the fixed schema adds it and
-  `insertOrderOnce` reuses an existing row.
-- `src/scenarios.ts`, `src/cli/demo.ts` — scenario definitions and demo CLI.
-- `src/recorder.ts`, `src/trace.ts` — trace capture, format, validation.
-- `src/replay.ts` — strict, fork and fixed replay with recorded provider calls.
-- `src/compare.ts` — normalized comparison and reusable run summaries.
-- `src/web/` — the Phase 5 demo server, page and regression-test export.
-- `tests/` — checkout, trace, replay, Phase 4 and web checks.
-
-## The bug, briefly
-
-The handler waits for the provider without cancelling the attempt when the
-client gives up. The abandoned attempt still finishes and inserts an order; the
-retry inserts another; nothing is unique per checkout id, so both are accepted.
-The full explanation, plus the intended fix direction, is in `PROJECT_STATUS.md`.
-
-The buggy handler is intentionally retained so the original failure remains
-reproducible and the exported regression test can fail against it.
-
-## Layout
-
-```
-src/
-  cli/demo.ts            documented scenario command
-  cli/record.ts          record a scenario to a versioned JSON trace
-  cli/validate-trace.ts  validate a trace file at runtime
-  cli/replay.ts          strict or fixed replay of a saved trace
-  cli/fork.ts            fork one attempt's provider delay into a new trace
-  cli/compare.ts         compare two runs without failing on divergence
-  cli/web.ts             start the local browser demo
-  compare.ts             normalized comparison + reusable compareRuns()
-  replay.ts              strict/fork/fixed execution + recorded provider
-  checkout.ts            client retry flow + buggy and fixed handlers
-  db.ts                  SQLite schema (buggy and fixed variants)
-  provider.ts            simulated provider + timing behaviours
-  recorder.ts            in-memory events, writes and provider calls
-  repository.ts          queries, instrumented writes, idempotent order insert
-  scenarios.ts           normal / duplicate wiring, trace assembly
-  scheduler.ts           virtual clock
-  trace.ts               format v1, builder, validation
-  web/                   demo server, views, export builder and static assets
-tests/
-  checkout.test.ts
-  trace.test.ts
-  replay.test.ts
-  phase4.test.ts
-  web.test.ts
-scripts/install-node.sh  optional project-local Node installer (this machine)
-PROJECT_STATUS.md
-```
+</details>
