@@ -1,2 +1,107 @@
 # checkout-replay
-A deterministic checkout debugger that replays a duplicate-order bug, lets you change payment timing, and exports a regression test.
+
+A small local checkout app that reproduces a **duplicate order after a payment
+timeout retry**. One logical checkout id, two attempts, two confirmed orders.
+
+Phase 1 of the request-replay project. Everything runs locally on SQLite with a
+simulated payment provider: no accounts, no credentials, no network calls, no
+real payments, no deployment.
+
+## Requirements
+
+- Node.js **24+** (`node:sqlite` and direct TypeScript execution are built in).
+- This machine ships Bun but no `node`/`npm`. `scripts/install-node.sh` downloads
+  a project-local Node into `.tools/node` (gitignored, no admin rights):
+
+```sh
+bash scripts/install-node.sh
+export PATH="$PWD/.tools/node:$PATH"
+npm install
+```
+
+On a machine that already has Node 24+, skip the installer and run `npm install`.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `npm run demo:normal` | Provider answers in time: **one** order |
+| `npm run demo:duplicate` | Timeout, retry, then the late response: **two** orders |
+| `npm test` | Automated checks for both scenarios |
+| `npm run typecheck` | Strict TypeScript, no emit |
+| `npm run check` | Typecheck + tests |
+
+Every demo invocation writes a **new** database file
+(`.data/<scenario>-<timestamp>-<pid>.sqlite`) and prints the virtual timeline,
+attempts, provider charges, and the orders found for the checkout id. The
+expected order count is never passed into the scenario; the CLI and tests read
+whatever the flow wrote.
+
+Sample output (duplicate):
+
+```
+    0ms  checkout.created     checkout chk_6fa4fe0d7775 for 2400
+    0ms  attempt.started      attempt 1 charges 2400
+  400ms  client.timeout       no response within 400ms; scheduling a retry ...
+  550ms  retry.started        attempt 2 reuses checkout chk_6fa4fe0d7775
+  550ms  attempt.started      attempt 2 charges 2400
+  670ms  provider.charged     pay_002 captured for attempt 2 after 120ms
+  670ms  order.created        ord_53e527faa24c from attempt 2
+  670ms  checkout.completed   client settled on attempt 2
+  900ms  provider.charged     pay_001 captured for attempt 1 after 900ms
+  900ms  order.created        ord_ba5fc5a763a1 from attempt 1 (late duplicate)
+```
+
+## The two scenarios
+
+| Scenario | Provider timing | Client | Result |
+| --- | --- | --- | --- |
+| `normal` | every attempt answers in 120 ms | 400 ms deadline not reached | one order |
+| `duplicate` | attempt 1 answers at 900 ms, attempt 2 in 120 ms | attempt 1 times out at 400 ms, retries at 550 ms with the **same checkout id** | two orders for that checkout id |
+
+## How it fits together
+
+```
+checkout id (chk_...) --- attempt 1 ---> provider charge (pay_001)
+        |                      \--> client timeout at 400ms
+        |                                     |
+        +--- attempt 2 ------> provider charge (pay_002) --> order
+                                              |
+                     attempt 1 answers at 900ms --> order (duplicate)
+```
+
+- `src/scheduler.ts` — a virtual clock. Every delay runs on it, and only
+  `runUntil()` moves time forward, so runs are instant and millisecond-exact.
+- `src/provider.ts` — the simulated provider; its behaviour decides the delay per
+  attempt and it records every charge against the checkout id.
+- `src/checkout.ts` — the client flow (one checkout id, timeout, retry with the
+  same id) and `createBuggyHandler`, the handler that keeps the bug.
+- `src/repository.ts` / `src/db.ts` — SQLite schema and queries. `orders` has no
+  `UNIQUE(checkout_id)` on purpose.
+- `src/scenarios.ts`, `src/cli/demo.ts` — scenario definitions and the CLI.
+- `tests/checkout.test.ts` — the automated checks.
+
+## The bug, briefly
+
+The handler waits for the provider without cancelling the attempt when the client
+gives up. The abandoned attempt still finishes and inserts an order; the retry
+inserts another; nothing is unique per checkout id, so both are accepted. The
+full explanation, plus the intended fix direction, is in `PROJECT_STATUS.md`.
+
+The buggy handler is intentionally retained for the later replay/fix demo.
+
+## Layout
+
+```
+src/
+  cli/demo.ts        documented scenario command
+  checkout.ts        client retry flow + buggy handler
+  db.ts              SQLite schema (no unique checkout id)
+  provider.ts        simulated provider + timing behaviours
+  repository.ts      queries, event trace, report
+  scenarios.ts       normal / duplicate wiring
+  scheduler.ts       virtual clock
+tests/checkout.test.ts
+scripts/install-node.sh
+PROJECT_STATUS.md
+```
