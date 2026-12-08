@@ -16,6 +16,7 @@
     "replay": "node src/cli/replay.ts",
     "fork": "node src/cli/fork.ts",
     "compare": "node src/cli/compare.ts",
+    "demo:web": "node src/cli/web.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"tests/**/*.test.ts\"",
     "check": "npm run typecheck && npm test"

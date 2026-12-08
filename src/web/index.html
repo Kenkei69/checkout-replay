@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Checkout Replay — one checkout, two orders</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <p class="eyebrow">checkout-replay · Phase 5</p>
+        <h1>One checkout, two orders</h1>
+        <p class="lede">
+          The duplicate recording stays pinned on the left. Fork the payment timing or replay with the fixed handler on
+          the right — the original never moves.
+        </p>
+      </div>
+      <div class="meta">
+        <span class="pill" id="recording-meta">Loading recording…</span>
+        <span class="pill ghost">127.0.0.1 · local only</span>
+      </div>
+    </header>
+
+    <section class="summary-grid" id="summary" aria-label="Run totals"></section>
+
+    <section class="actions" aria-label="Demo actions">
+      <form class="card action" id="fork-form" novalidate>
+        <h2><span class="step">1</span> Fork timing</h2>
+        <p>Change when attempt 1's payment response arrives, measured from the moment it calls the provider.</p>
+        <label for="delay">First payment response delay (ms)</label>
+        <div class="input-row">
+          <input
+            id="delay"
+            name="delay"
+            type="number"
+            min="0"
+            max="600000"
+            step="1"
+            value="120"
+            inputmode="numeric"
+            autocomplete="off"
+          />
+          <button id="fork-button" type="submit">Fork timing</button>
+        </div>
+        <p class="hint">
+          At <strong>120 ms</strong> the provider answers inside the 400 ms deadline: one order, one charge, no retry.
+        </p>
+        <p class="error" id="fork-error" hidden></p>
+      </form>
+
+      <div class="card action">
+        <h2><span class="step">2</span> Replay with the fix</h2>
+        <p>Runs the fixed handler with the original recording and its recorded payment timing — even after a fork.</p>
+        <button id="fixed-button" type="button">Replay with the fix</button>
+        <p class="hint">
+          One persisted order, two simulated charges. The late attempt reuses the order created by the retry.
+        </p>
+        <p class="error" id="fixed-error" hidden></p>
+      </div>
+
+      <div class="card action" id="export">
+        <h2><span class="step">3</span> Export regression test</h2>
+        <p>A runnable <code>node:test</code> file with this recording embedded as a fixture.</p>
+        <a id="export-button" class="button" href="/api/export" download>Download regression test</a>
+        <p class="hint">
+          Server copy: <code id="export-path">…</code> — keep the downloaded file at that path so its two relative
+          imports resolve, or adjust them.
+        </p>
+        <pre class="command" id="export-command">Loading…</pre>
+        <p class="hint">
+          Buggy handler, expected to fail the one-order assertion:<br /><code id="buggy-command"></code>
+        </p>
+      </div>
+    </section>
+
+    <main class="workspace">
+      <section class="panel" id="original-panel" aria-label="Original recording"></section>
+      <section class="panel" id="comparison-panel" aria-label="Latest comparison"></section>
+    </main>
+
+    <footer>
+      <p>
+        Local demo only. Strict replay, fork, fixed replay and export all run the real checkout flow against fresh
+        SQLite databases.
+      </p>
+    </footer>
+    <noscript><p class="noscript">This demo needs JavaScript.</p></noscript>
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>

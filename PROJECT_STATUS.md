@@ -4,7 +4,7 @@ Handover document for the request-replay project. Read this first, then
 `README.md`. Update it at the end of every phase.
 
 - **Project folder:** `checkout-replay/`
-- **Phase:** 4 complete — timing forks, run comparison and the fixed handler.
+- **Phase:** 5 complete — local browser demo for fork, fixed replay and regression-test export.
 - **Snapshot:** 2026-12-08.
 - **Workspace:** standalone folder, moved out of the shared project workspace on 2026-12-08.
 - **Runs with:** Node 24.23.0 (project-local), TypeScript 5.9, SQLite via
@@ -22,7 +22,7 @@ Handover document for the request-replay project. Read this first, then
 | 2b — Relocation | Copied with Git history to a standalone workspace; checks, recordings and validation re-run there | Complete |
 | 3 — Replay CLI | Replay a saved v1 trace through the real checkout flow, compare with the recording | Complete |
 | 4 — Fork, compare, fixed handler | Timing forks, run comparison, idempotent order write with UNIQUE(checkout_id) | Complete |
-| 5 — UI (not started) | Reuse the run comparison in the Phase 5 UI | Pending |
+| 5 — Browser demo | Local UI over replay/fork/compare, three actions, runnable regression-test export | Complete |
 
 ---
 
@@ -154,6 +154,7 @@ npm run replay -- .data/traces/duplicate.json
 npm run fork -- .data/traces/duplicate.json 1 120 .data/traces/duplicate-fast.json
 npm run compare -- .data/traces/duplicate.json .data/traces/duplicate-fast.json
 npm run replay -- .data/traces/duplicate.json --handler fixed --out .data/traces/duplicate-fixed.json
+npm run demo:web            # http://127.0.0.1:4173 (DEMO_PORT to override)
 # any path / scenario:
 node src/cli/record.ts <normal|duplicate> <output.json>
 node src/cli/replay.ts <trace.json> [--handler buggy|fixed] [--out <trace.json>]
@@ -414,6 +415,89 @@ Fork traces are ordinary v1 traces and do replay strictly.
 
 ---
 
+## Phase 5 — browser demo
+
+**Goal:** make the existing replay, fork and comparison modules explorable in a
+browser, without changing the CLI behaviour or adding dependencies.
+
+### What was added
+
+- `npm run demo:web` — starts a local server on **http://127.0.0.1:4173** and
+  prints the recording, counts, export path and both test commands. It uses
+  `node:http` only; static assets live in `src/web/`. Set `DEMO_PORT` to use a
+  different port (deliberately not `PORT`, which shells and hosts often preset).
+- Startup bootstraps `.data`: if `.data/traces/duplicate.json` is missing it
+  records the synthetic duplicate scenario into a fresh SQLite database and
+  writes the trace; otherwise it loads the existing trace. It also regenerates
+  `.data/exports/regression-duplicate.test.ts` from the pinned recording.
+- `src/web/view.ts` — JSON-safe run views (events with phases, provider calls,
+  persisted orders, attempts, order writes) and comparison views used by both
+  the page and its tests.
+- `src/web/server.ts` — `/api/state`, `POST /api/fork`, `POST /api/fixed` and
+  `GET /api/export`. Every action runs against a new SQLite database and always
+  compares with the same in-memory pinned original recording, so the original
+  stays on screen and a fork can never become the input to the fix.
+- `src/web/index.html`, `src/web/app.js`, `src/web/styles.css` — the page. It
+  shows the original timeline alongside the latest comparison, separate counts
+  for persisted orders and simulated charges, the first timeline difference
+  highlighted in the aligned timelines, and the order-write lists for both runs.
+- `src/web/export-test.ts` — emits a runnable `node:test` file with the trace
+  embedded as `FIXTURE` and a `REPLAY_HANDLER` switch. The page serves it as a
+  download and shows the exact fixed/buggy commands.
+- `tests/web.test.ts` — 4 checks (27 tests total): empty-`.data` bootstrap and
+  initial view, fork/fixed after a fork with invalid-delay errors, export
+  headers/content, and running the exported artifact in both handler modes.
+
+### Actions and validation
+
+| Action | Behaviour |
+| --- | --- |
+| Fork timing | Delay defaults to **120 ms**, editable. At 120 ms: 1 order, 1 charge, no retry. Whole integers 0–600000 only; the server returns 400 with a readable message and the page also validates locally. |
+| Replay with the fix | Always the pinned original recording and its payment timing. 1 order, 2 charges; the late attempt reuses the retry-created order. |
+| Export regression test | Downloads `.data/exports/regression-duplicate.test.ts` with the fixture embedded and the one-order assertion. |
+
+A fork targets attempt 1 and runs the buggy handler. `POST /api/fork` accepts
+`{"delayMs":120}`; `POST /api/fixed` takes no input. The latest comparison lives
+in server memory and resets to the baseline (original vs original, no
+differences) when the server restarts. Reloading the page shows the server's
+current latest comparison while the original panel stays pinned.
+
+### Exact commands
+
+```sh
+npm run demo:web
+# open http://127.0.0.1:4173
+
+# exported test, from the project root (passes)
+node --test .data/exports/regression-duplicate.test.ts
+
+# same artifact against the buggy handler (fails the one-order assertion)
+REPLAY_HANDLER=buggy node --test .data/exports/regression-duplicate.test.ts
+```
+
+The exported file imports `../../src/replay.ts` and `../../src/trace.ts`, so keep
+it two levels below the project root (the server's copy is already there) or
+adjust those two imports after downloading it elsewhere.
+
+### Verification (2026-12-08, server at 127.0.0.1:4173)
+
+| Check | Result |
+| --- | --- |
+| `npm run check` | exit 0; **27 pass, 0 fail** |
+| Automated empty-`.data` bootstrap | trace generated, `trc_...`, 2 orders, 2 charges, 2 provider calls; baseline latest comparison |
+| Initial page | original timeline 0–900 ms with timeout 400, retry 550, charges at 670/900, orders at 670/900; 2 persisted orders and 2 simulated charges in separate counts; baseline shows no difference |
+| Fork timing at 120 ms (browser) | 1 order, 1 charge; no `client.timeout` in B; first difference `events[2]` (`client.timeout` vs `provider.charged`), highlighted |
+| Invalid delay `1.5` (browser) | readable page error `Enter a whole number of milliseconds (0 or more).`; latest comparison untouched |
+| Replay with the fix (browser) | 1 order, 2 charges; first difference `events[11]` (`order.created` vs `order.reused`); late attempt reuses the retry order; only one orders insert (670 ms); original still 2 orders / 2 charges |
+| `GET /api/export` | 200, `text/typescript; charset=utf-8`, `attachment; filename="regression-duplicate.test.ts"`, 9269 bytes, fixture and handler switch present |
+| Downloaded artifact, fixed | exit 0; `✔ duplicate checkout persists one order (fixed handler)` |
+| Downloaded artifact, buggy | exit 1; `AssertionError: one logical checkout must persist exactly one order`, `2 !== 1` |
+| Browser console/network | no console messages; page, styles, script, state, fork, fixed and export requests all 200 |
+
+The server was left running with `npm run demo:web` at
+**http://127.0.0.1:4173** (listener PID recorded at startup). Nothing was
+deployed; the server binds loopback only.
+
 ## Open issues
 
 1. **The duplicate is intentional.** The buggy handler and schema stay for
@@ -444,8 +528,14 @@ Fork traces are ordinary v1 traces and do replay strictly.
 11. **Fixed traces are not strict-replayable by design.** Strict replay keeps
     the buggy handler; a fixed trace is meant for `npm run compare`.
 12. **Compare aligns events by position.** It reports the first event-level
-    difference rather than a semantic alignment of attempts; the structured
-    `compareRuns` result leaves room for richer alignment in the Phase 5 UI.
+    difference rather than a semantic alignment of attempts; the demo aligns
+    timelines by position and highlights the first differing event.
+13. **The demo's latest comparison is in server memory.** It is shared by every
+    local viewer and resets to the baseline on restart; only the pinned original
+    is durable (the trace file).
+14. **The exported artifact has relative imports.** It is runnable where the
+    server writes it, `.data/exports/`, which keeps it two levels below the
+    project root. A copy downloaded elsewhere must adjust its two imports.
 
 ---
 
@@ -463,6 +553,7 @@ npm run replay -- .data/traces/duplicate.json
 npm run fork -- .data/traces/duplicate.json 1 120 .data/traces/duplicate-fast.json
 npm run compare -- .data/traces/duplicate.json .data/traces/duplicate-fast.json
 npm run replay -- .data/traces/duplicate.json --handler fixed --out .data/traces/duplicate-fixed.json
+npm run demo:web                      # http://127.0.0.1:4173
 ```
 
 Start every later phase by reading this file, then `README.md`, then

@@ -3,7 +3,7 @@
 A small local checkout app that reproduces a **duplicate order after a payment
 timeout retry**. One logical checkout id, two attempts, two confirmed orders.
 
-Phases 1–4 of the request-replay project. Everything runs locally on SQLite with
+Phases 1–5 of the request-replay project. Everything runs locally on SQLite with
 a simulated payment provider: no accounts, no credentials, no network calls, no
 real payments, no deployment.
 
@@ -34,6 +34,7 @@ On a machine that already has Node 24+, skip the installer and run `npm install`
 | `npm run fork -- <path> <attempt> <delayMs> <out>` | Re-run with one attempt's provider delay changed; writes a fork trace |
 | `npm run compare -- <a> <b>` | First timeline difference, attempts, order writes and both order counts |
 | `npm run replay -- <path> --handler fixed --out <path>` | Fixed handler: one order per checkout, charges still per attempt |
+| `npm run demo:web` | Browser demo on `http://127.0.0.1:4173`: fork, fixed replay, export |
 | `npm test` | Automated checks for both scenarios and traces |
 | `npm run typecheck` | Strict TypeScript, no emit |
 | `npm run check` | Typecheck + tests |
@@ -64,6 +65,39 @@ Sample output (duplicate):
   900ms  provider.charged     pay_001 captured for attempt 1 after 900ms
   900ms  order.created        ord_ba5fc5a763a1 from attempt 1 (late duplicate)
 ```
+
+## Browser demo (Phase 5)
+
+```sh
+npm run demo:web
+# open http://127.0.0.1:4173
+```
+
+One command starts a local-only server (bind `127.0.0.1`, `DEMO_PORT` to
+override the port). On startup it loads `.data/traces/duplicate.json`, or records
+the synthetic duplicate scenario first when `.data` is empty, and writes the
+exported regression test to `.data/exports/`.
+
+The page keeps the original duplicate timeline pinned on the left and the latest
+comparison beside it, with persisted orders and simulated charges counted
+separately and the first differing event highlighted.
+
+| Action | Result |
+| --- | --- |
+| **Fork timing** (default 120 ms, editable) | 1 order, 1 charge, no retry; the original stays visible |
+| **Replay with the fix** (always the original recording) | 1 order, 2 charges; the late attempt reuses the retry-created order |
+| **Export regression test** | Downloads a runnable `node:test` file with the recording embedded as a fixture |
+
+The exported file is also kept at `.data/exports/regression-duplicate.test.ts`,
+where its relative imports resolve:
+
+```sh
+node --test .data/exports/regression-duplicate.test.ts                     # passes
+REPLAY_HANDLER=buggy node --test .data/exports/regression-duplicate.test.ts # fails one-order assertion
+```
+
+The demo's latest comparison is in server memory; restarting returns it to the
+baseline (original vs original). Nothing is uploaded or deployed.
 
 ## The two scenarios
 
@@ -151,6 +185,7 @@ src/
   cli/replay.ts        strict or fixed replay of a saved trace
   cli/fork.ts          fork one attempt's provider delay into a new trace
   cli/compare.ts       compare two runs without failing on divergence
+  cli/web.ts           start the local browser demo
   compare.ts           normalized comparison + reusable compareRuns()
   replay.ts            strict/fork/fixed execution + recorded provider
   checkout.ts          client retry flow + buggy handler
@@ -161,8 +196,10 @@ src/
   scenarios.ts         normal / duplicate wiring, trace assembly
   scheduler.ts         virtual clock
   trace.ts             format v1, builder, validation
+  web/                 demo server, views, export builder and static page assets
 tests/checkout.test.ts
 tests/trace.test.ts
+tests/web.test.ts
 scripts/install-node.sh
 PROJECT_STATUS.md
 ```
