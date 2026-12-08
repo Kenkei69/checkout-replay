@@ -6,6 +6,7 @@ Handover document for the request-replay project. Read this first, then
 - **Project folder:** `checkout-replay/`
 - **Phase:** 2 complete — versioned trace recording for both scenarios.
 - **Snapshot:** 2026-12-08.
+- **Workspace:** standalone folder, moved out of the shared project workspace on 2026-12-08.
 - **Runs with:** Node 24.23.0 (project-local), TypeScript 5.9, SQLite via
   `node:sqlite`. No runtime dependencies, no credentials, no network, no deploy.
 
@@ -18,6 +19,7 @@ Handover document for the request-replay project. Read this first, then
 | 0 — Setup | New folder, Git repo, TypeScript/Node/SQLite scaffold, deps, scripts, this file | Complete |
 | 1 — Checkout replay | Checkout with timeout retry, simulated provider, two scheduler-driven scenarios, automated checks | Complete |
 | 2 — Trace recording | Versioned JSON traces for both scenarios, runtime validation, record/validate CLIs | Complete |
+| 2b — Relocation | Copied with Git history to a standalone workspace; checks, recordings and validation re-run there | Complete |
 | 3 — Fix (not started) | Make checkout idempotent, stop the duplicate, replay a recorded trace | Pending |
 
 ---
