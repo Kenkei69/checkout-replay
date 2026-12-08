@@ -3,7 +3,7 @@
 Handover document for the request-replay project. Read this first, then
 `README.md`. Update it at the end of every phase.
 
-- **Project folder:** `checkout-replay/`
+- **Project folder:** `checkout-replay/` (the root of this checkout)
 - **Phase:** 6 complete — clean-checkout documentation and verification.
 - **Snapshot:** 2026-12-08.
 - **Workspace:** standalone folder, moved out of the shared project workspace on 2026-12-08.
