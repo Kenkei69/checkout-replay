@@ -1,5 +1,5 @@
 import type { Db } from './db.ts'
-import type { SimulatedPaymentProvider } from './provider.ts'
+import type { PaymentProvider } from './provider.ts'
 import type { Recorder } from './recorder.ts'
 import {
   attemptIdFor,
@@ -30,7 +30,7 @@ export type AttemptHandler = {
 
 export type CheckoutDeps = {
   db: Db
-  provider: SimulatedPaymentProvider
+  provider: PaymentProvider
   scheduler: VirtualScheduler
   recorder: Recorder
 }
@@ -115,15 +115,35 @@ export type FlowResult = {
   retried: boolean
 }
 
+export type FlowSettings = {
+  clientTimeoutMs: number
+  retryDelayMs: number
+  maxAttempts: number
+}
+
+/** The Phase 1 timings. A replay passes the settings recorded in its trace. */
+export const FLOW_SETTINGS: FlowSettings = {
+  clientTimeoutMs: CLIENT_TIMEOUT_MS,
+  retryDelayMs: RETRY_DELAY_MS,
+  maxAttempts: MAX_ATTEMPTS,
+}
+
+export type FlowOptions = {
+  input: CheckoutInput
+  settings?: Partial<FlowSettings>
+}
+
 /**
- * The client side of the checkout: one logical checkout id, up to two attempts,
- * and a fresh retry that deliberately reuses the same id.
+ * The client side of the checkout: one logical checkout id, a client deadline
+ * per attempt, and retries that deliberately reuse the same id. The settings
+ * default to the Phase 1 timings; a replay passes the recorded ones.
  */
 export async function runCheckoutFlow(
   deps: Pick<CheckoutDeps, 'db' | 'scheduler' | 'recorder'> & { handler: AttemptHandler },
-  options: { input: CheckoutInput },
+  options: FlowOptions,
 ): Promise<FlowResult> {
   const { db, scheduler, recorder, handler } = deps
+  const settings: FlowSettings = { ...FLOW_SETTINGS, ...options.settings }
   const amount = options.input.amount
   const checkoutId = `chk_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
 
@@ -135,50 +155,53 @@ export async function runCheckoutFlow(
     detail: `checkout ${checkoutId} for ${amount} ${options.input.currency}`,
   })
 
-  const firstOutcome = await withClientTimeout(
-    deps,
-    checkoutId,
-    1,
-    handler.start({ checkoutId, attemptNumber: 1, amount }),
-  )
-  if (firstOutcome === 'settled') {
+  for (let attemptNumber = 1; ; attemptNumber += 1) {
+    const outcome = await withClientTimeout(
+      deps,
+      settings.clientTimeoutMs,
+      checkoutId,
+      attemptNumber,
+      handler.start({ checkoutId, attemptNumber, amount }),
+    )
+
+    if (outcome === 'settled') {
+      logEvent(db, recorder, {
+        checkoutId,
+        at: scheduler.now(),
+        kind: 'checkout.completed',
+        detail:
+          attemptNumber === 1
+            ? 'client received a response on attempt 1'
+            : `client settled on attempt ${attemptNumber}`,
+      })
+      return { checkoutId, clientOutcome: 'settled', attempts: attemptNumber, retried: attemptNumber > 1 }
+    }
+
+    if (attemptNumber >= settings.maxAttempts) {
+      logEvent(db, recorder, {
+        checkoutId,
+        at: scheduler.now(),
+        kind: 'checkout.completed',
+        detail: `client ${outcome} on attempt ${attemptNumber}`,
+      })
+      return { checkoutId, clientOutcome: outcome, attempts: attemptNumber, retried: attemptNumber > 1 }
+    }
+
     logEvent(db, recorder, {
       checkoutId,
       at: scheduler.now(),
-      kind: 'checkout.completed',
-      detail: 'client received a response on attempt 1',
+      kind: 'client.timeout',
+      detail: `no response within ${settings.clientTimeoutMs}ms; scheduling a retry with the same checkout id`,
     })
-    return { checkoutId, clientOutcome: 'settled', attempts: 1, retried: false }
+    await scheduler.sleep(settings.retryDelayMs)
+
+    logEvent(db, recorder, {
+      checkoutId,
+      at: scheduler.now(),
+      kind: 'retry.started',
+      detail: `attempt ${attemptNumber + 1} reuses checkout ${checkoutId}`,
+    })
   }
-
-  logEvent(db, recorder, {
-    checkoutId,
-    at: scheduler.now(),
-    kind: 'client.timeout',
-    detail: `no response within ${CLIENT_TIMEOUT_MS}ms; scheduling a retry with the same checkout id`,
-  })
-  await scheduler.sleep(RETRY_DELAY_MS)
-
-  logEvent(db, recorder, {
-    checkoutId,
-    at: scheduler.now(),
-    kind: 'retry.started',
-    detail: `attempt 2 reuses checkout ${checkoutId}`,
-  })
-  const secondOutcome = await withClientTimeout(
-    deps,
-    checkoutId,
-    2,
-    handler.start({ checkoutId, attemptNumber: 2, amount }),
-  )
-
-  logEvent(db, recorder, {
-    checkoutId,
-    at: scheduler.now(),
-    kind: 'checkout.completed',
-    detail: `client ${secondOutcome} on attempt 2`,
-  })
-  return { checkoutId, clientOutcome: secondOutcome, attempts: 2, retried: true }
 }
 
 /**
@@ -189,6 +212,7 @@ export async function runCheckoutFlow(
  */
 async function withClientTimeout(
   deps: Pick<CheckoutDeps, 'db' | 'scheduler' | 'recorder'>,
+  clientTimeoutMs: number,
   checkoutId: string,
   attemptNumber: number,
   work: Promise<void>,
@@ -197,7 +221,7 @@ async function withClientTimeout(
     () => 'settled' as const,
     () => 'failed' as const,
   )
-  const timeout = deps.scheduler.sleep(CLIENT_TIMEOUT_MS).then(() => 'timed_out' as const)
+  const timeout = deps.scheduler.sleep(clientTimeoutMs).then(() => 'timed_out' as const)
   const outcome = await Promise.race([settled, timeout])
 
   if (outcome === 'timed_out') {

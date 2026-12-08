@@ -4,7 +4,7 @@ Handover document for the request-replay project. Read this first, then
 `README.md`. Update it at the end of every phase.
 
 - **Project folder:** `checkout-replay/`
-- **Phase:** 2 complete — versioned trace recording for both scenarios.
+- **Phase:** 3 complete — deterministic replay of a saved v1 trace.
 - **Snapshot:** 2026-12-08.
 - **Workspace:** standalone folder, moved out of the shared project workspace on 2026-12-08.
 - **Runs with:** Node 24.23.0 (project-local), TypeScript 5.9, SQLite via
@@ -20,7 +20,8 @@ Handover document for the request-replay project. Read this first, then
 | 1 — Checkout replay | Checkout with timeout retry, simulated provider, two scheduler-driven scenarios, automated checks | Complete |
 | 2 — Trace recording | Versioned JSON traces for both scenarios, runtime validation, record/validate CLIs | Complete |
 | 2b — Relocation | Copied with Git history to a standalone workspace; checks, recordings and validation re-run there | Complete |
-| 3 — Fix (not started) | Make checkout idempotent, stop the duplicate, replay a recorded trace | Pending |
+| 3 — Replay CLI | Replay a saved v1 trace through the real checkout flow, compare with the recording | Complete |
+| 4 — Fix (not started) | Make checkout idempotent, stop the duplicate | Pending |
 
 ---
 
@@ -43,7 +44,7 @@ the clock, so runs are instant and millisecond-exact.
 
 **The bug is intentional.** `createBuggyHandler` (in `src/checkout.ts`) is the
 single handler for both scenarios. `orders` has no `UNIQUE(checkout_id)`. Do not
-fix either before the Phase 3 demo.
+fix either before the Phase 4 fix: Phase 3 replays the buggy flow as recorded.
 
 ---
 
@@ -124,8 +125,8 @@ timeline; the trace's events come from the recorder at the same call sites.
 ### Intentionally varying metadata
 
 Generated per run and excluded from reproducibility comparisons: `metadata.traceId`,
-`scenario.checkout.id`, attempt ids, order ids, charge ids, and
-`database.fileName`. Charge references (`pay_001`, `pay_002`), provider call ids
+`scenario.checkout.id`, attempt ids, order ids, and `database.fileName`. Charge
+references (`pay_001`, `pay_002`), charge ids (`chg_pay_001`), provider call ids
 (`call_1`, `call_2`), all timings, event order and outcomes are deterministic.
 
 ---
@@ -145,8 +146,11 @@ npm run record:normal        # .data/traces/normal.json
 npm run record:duplicate     # .data/traces/duplicate.json
 npm run trace:validate -- .data/traces/normal.json
 npm run trace:validate -- .data/traces/duplicate.json
+npm run replay -- .data/traces/normal.json
+npm run replay -- .data/traces/duplicate.json
 # any path / scenario:
 node src/cli/record.ts <normal|duplicate> <output.json>
+node src/cli/replay.ts <trace.json>
 ```
 
 ---
@@ -187,50 +191,130 @@ Automated checks that matter for this phase (`tests/trace.test.ts`):
 - The record CLI (spawned as a real child process) runs the flow in its own
   fresh `.data/` database and writes a trace that parses and validates.
 
-Not verified: no HTTP/browser surface (CLI only), no replay of a trace yet (that
-is Phase 3), and no real payment provider.
+Not verified: no HTTP/browser surface (CLI only) and no real payment provider.
+Replay is covered in Phase 3 below.
 
 ---
 
-## Inputs Phase 3 can use for deterministic replay
+## Phase 3 — replay CLI
 
-Everything needed to reproduce a run is inside the trace:
+**Goal:** execute a saved v1 trace through the real checkout flow, on a fresh
+SQLite database, and fail with the first meaningful difference from the
+recording. The intentional duplicate bug is unchanged and still present for
+Phase 4.
 
-- `scenario.input` — the synthetic cart (amount, currency, line item, customer).
-- `scenario.settings` — client timeout (400 ms), retry delay (150 ms), max
-  attempts (2), run-until (10 000 ms), and the provider behaviour
-  (`prompt` / `late-success`).
-- `provider.calls[].request` — per-attempt `amount`, `delayMs` and
-  `requestedAtMs`; these delays are what make the duplicate happen, so a replay
-  scheduler should use them rather than re-deriving from the behaviour name.
-- `events` — ordered boundaries with `seq` + virtual `atMs`, to assert replay
-  timing.
-- `database.writes` and `database.finalState` — expected writes and persisted
-  rows to compare a replay against.
-- `summary` — the expected outcome (`settled`, order count, duplicate flag).
+### What was added
 
-Replay should treat `metadata.traceId`, `scenario.checkout.id`, attempt ids,
-order ids, charge ids and `database.fileName` as fresh per run, and compare the
-stable fields (timings, order, kinds, references, counts). Phase 3's fix will
-change `summary.orderCount` for the duplicate scenario, so replay comparisons
-should read the expected outcome from the trace rather than hard-coding 2.
+- `src/replay.ts` — `replayTrace(recording, dbPath)`: opens a brand-new database,
+  migrates it, reuses the real `runCheckoutFlow` + `createBuggyHandler`, drains
+  the virtual clock, reads the final rows back from SQLite, builds and validates
+  the replay's own v1 trace, then compares it with the recording.
+- `ReplayPaymentProvider` (same file) — serves the recording instead of
+  simulating a provider. Each charge is matched against the next recorded call
+  (attempt number, amount, requested-at time, one logical checkout id) and the
+  recorded response (`pay_...` at the recorded `chargedAtMs`) is delivered at its
+  recorded virtual time. An unrecorded call is answered immediately with a
+  `pay_unrecorded_*` reference so the run finishes and every other difference is
+  visible; it is reported first. Recorded calls that are never requested are
+  reported as unused.
+- `src/compare.ts` — field-by-field comparison in reporting order: provider calls,
+  row counts, events, write journal, checkout/attempt/charge/order rows, summary.
+  `describeDivergence` renders `path: expected X, actual Y`.
+- `src/cli/replay.ts` — the command. Validates the file before running, creates
+  its own fresh database (`.data/replay-<scenario>-<timestamp>-<pid>-<random>.sqlite`),
+  prints the replay, and exits 1 on a divergence.
+- `src/checkout.ts` — `runCheckoutFlow` accepts optional settings
+  (`clientTimeoutMs`, `retryDelayMs`, `maxAttempts`), defaults to the unchanged
+  Phase 1 constants, and retries in a loop bounded by `maxAttempts`. A replay
+  passes the recorded values.
+- `src/provider.ts` — the handler now depends on a structural `PaymentProvider`.
+- `tests/replay.test.ts` — 7 checks (16 tests total).
+
+### Exact replay command
+
+```sh
+npm run replay -- .data/traces/normal.json
+npm run replay -- .data/traces/duplicate.json
+node src/cli/replay.ts <trace.json>        # any v1 trace
+```
+
+Exit codes: `0` the replay matches, `1` a divergence or invalid input, `2` no
+path given. Every invocation writes a new database and prints its path.
+
+### Comparison and normalization
+
+Compared: provider calls (attempt, amount, delay, requested-at, response),
+events (`seq`, `atMs`, `kind`, `detail`), the write journal (`seq`, `atMs`,
+table, action, key), the checkout/attempt/charge/order rows queried from SQLite,
+and the summary.
+
+Only values that intentionally vary per run are normalized, and the mapping is
+bijective, so a reference to the wrong record cannot pass:
+
+| Value | Replay treatment |
+| --- | --- |
+| `metadata.traceId`, `metadata.recordedAt`, `database.fileName` | not compared |
+| `scenario.checkout.id` | mapped `<checkout>` on both sides |
+| attempt ids (`<checkout>_a<n>`) | mapped through the checkout id; attempt number still compared |
+| order ids (`ord_...`) | mapped `<order:1>`, `<order:2>` by persisted order (created-at, then attempt) |
+| payment references (`pay_...`) | compared literally; the replay supplies the recorded ones |
+| charge ids (`chg_<reference>`) | compared literally (they derive from the reference) |
+| `checkoutId` in orders, calls and events | must map to `<checkout>`; any other id stays raw and fails |
+
+The first divergence is printed with its field, expected value and actual value.
+
+### Verification (2026-12-08)
+
+| Command | Result |
+| --- | --- |
+| `npm run check` | exit 0; **16 pass, 0 fail** (7 new replay checks) |
+| `npm run replay -- .data/traces/normal.json` | exit 0; 6 events, 5 writes, 1 provider call, 1 order |
+| `npm run replay -- .data/traces/duplicate.json` | exit 0; 12 events, 10 writes, 2 provider calls, 2 orders (duplicate) |
+| 20 replays of `normal.json`, fresh database each | 20/20 matched; order counts `[1]`; 1 distinct normalized signature |
+| 20 replays of `duplicate.json`, fresh database each | 20/20 matched; order counts `[2]`; 1 distinct normalized signature |
+| changed expectation (`orders[0].amount` 2400 → 2401) | exit 1: `database.finalState.orders[0].amount: expected 2401, actual 2400` |
+| unexpected provider call (`duplicate` with `call_2` removed and `summary.providerCalls` 1) | exit 1: `provider.calls[1]: expected "no more than 1 provider call(s); the recording has no call for attempt 2", actual {callId: call_2, attemptNumber: 2, ...}` |
+| unused recorded provider call (extra call appended to a normal trace) | automated check reports `provider.calls[1]`, actual `no provider call was made` |
+| `version: 99` trace | exit 1: `invalid trace: Unsupported trace version 99; this build supports version 1 (at version)` |
+| `npm run record:normal` | exit 0; 6 events (0–120 ms), 5 writes, 1 call, 1 order; replay of the regenerated file exits 0 |
+| `npm run record:duplicate` | exit 0; 12 events (0–900 ms), 10 writes, 2 calls, 2 orders; replay of the regenerated file exits 0 |
+
+The 20-run loop used the saved `.data/traces/*.json` files and a fresh
+`replay-*.sqlite` per run; it asserted every replay matched and that
+`normalizeTrace()` produced one signature per scenario. The automated test repeats
+20 replays per scenario from freshly recorded traces (40 replays) with the same
+result.
+
+Not verified: no real payment provider and no network path; the replay supplies
+recorded references, so reference stability is a property of the recording.
+
 
 ---
 
 ## Open issues
 
-1. **The duplicate is intentional.** Do not "clean it up" before the Phase 3
-   demo; `createBuggyHandler` and `src/db.ts` carry comments saying so.
+1. **The duplicate is intentional.** Do not "clean it up" before the Phase 4
+   fix; `createBuggyHandler` and `src/db.ts` carry comments saying so. The
+   Phase 3 replay reproduces it faithfully.
 2. **The provider charges per request** with no idempotency key, which is why
    `pay_001` and `pay_002` both exist. Part of the bug surface.
 3. **Trace format v1 is now an input format.** Additive fields are acceptable;
-   any semantic change needs a version bump and a migration decision.
+   any semantic change needs a version bump and a migration decision. The replay
+   reads v1 only and validates before opening a database.
 4. **Traces are local files.** The record CLI writes wherever it is pointed; the
    examples use gitignored `.data/`. Nothing is uploaded.
 5. **The record CLI stores the database file name, not its path.** The path is
    printed at record time and lives under `.data/`.
 6. **No provider failure mode** (declined card) — only timing is simulated.
 7. **Project-local Node is machine-specific** and gitignored.
+8. **Replay uses recorded payment responses.** A later fix that allocates
+   references differently from the recording will need a trace version bump or
+   an explicit normalization decision; both current scenarios use `pay_001` and
+   `pay_002`.
+9. **Replay drains past `runUntilMs` only by a bounded horizon**
+   (`maxAttempts * (timeout + retry) + longest delay`) so a tampered timeout
+   cannot hang the virtual clock. A trace whose recorded work ends after its
+   `runUntilMs` is rejected as invalid input.
 
 ---
 
@@ -244,8 +328,11 @@ npm install
 npm run check
 npm run record:duplicate
 npm run trace:validate -- .data/traces/duplicate.json
+npm run replay -- .data/traces/duplicate.json
 ```
 
 Start every later phase by reading this file, then `README.md`, then
 `src/trace.ts` (format + validation), `src/scenarios.ts` (execution + trace
-assembly), `src/checkout.ts` (flow + handler) and `src/db.ts` (schema).
+assembly), `src/checkout.ts` (flow + handler), `src/db.ts` (schema),
+`src/replay.ts` (replay execution + recorded provider) and `src/compare.ts`
+(normalization + divergence reporting).

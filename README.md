@@ -3,7 +3,7 @@
 A small local checkout app that reproduces a **duplicate order after a payment
 timeout retry**. One logical checkout id, two attempts, two confirmed orders.
 
-Phases 1–2 of the request-replay project. Everything runs locally on SQLite with
+Phases 1–3 of the request-replay project. Everything runs locally on SQLite with
 a simulated payment provider: no accounts, no credentials, no network calls, no
 real payments, no deployment.
 
@@ -30,6 +30,7 @@ On a machine that already has Node 24+, skip the installer and run `npm install`
 | `npm run record:normal` | Record a normal run to `.data/traces/normal.json` |
 | `npm run record:duplicate` | Record a duplicate run to `.data/traces/duplicate.json` |
 | `npm run trace:validate -- <path>` | Validate a trace file at runtime |
+| `npm run replay -- <path>` | Replay a saved trace and compare it with the recording |
 | `npm test` | Automated checks for both scenarios and traces |
 | `npm run typecheck` | Strict TypeScript, no emit |
 | `npm run check` | Typecheck + tests |
@@ -98,8 +99,8 @@ written where you point the command (examples use the gitignored `.data/`).
 
 Generated IDs are intentionally fresh on every run: `metadata.traceId`, the
 checkout id, attempt ids, order ids, charge ids, and the database file name.
-Charge references (`pay_001`, `pay_002`) and all timings, event order and
-outcomes are deterministic. `npm run trace:validate -- <path>` re-checks a file
+Charge references (`pay_001`, `pay_002`), charge ids and all timings, event order
+and outcomes are deterministic. `npm run trace:validate -- <path>` re-checks a file
 and exits 1 with a specific message for malformed JSON, a missing field, an
 inconsistent summary, or an unsupported format/version.
 
@@ -144,6 +145,9 @@ src/
   cli/demo.ts          documented scenario command
   cli/record.ts        record a scenario to a versioned JSON trace
   cli/validate-trace.ts  validate a trace file at runtime
+  cli/replay.ts        replay a saved trace and compare it with the recording
+  compare.ts           normalized recording-vs-replay comparison
+  replay.ts            replay execution + recorded provider responses
   checkout.ts          client retry flow + buggy handler
   db.ts                SQLite schema (no unique checkout id)
   provider.ts          simulated provider + timing behaviours

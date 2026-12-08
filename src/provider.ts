@@ -41,7 +41,12 @@ export type ChargeReceipt = {
   chargedAtMs: number
 }
 
-export class SimulatedPaymentProvider {
+/** What the checkout handler needs from a provider: one charge request. */
+export type PaymentProvider = {
+  charge(input: ChargeInput): Promise<ChargeReceipt>
+}
+
+export class SimulatedPaymentProvider implements PaymentProvider {
   private db: Db
   private scheduler: VirtualScheduler
   private behaviour: ProviderBehaviour
