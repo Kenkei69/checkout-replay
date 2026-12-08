@@ -4,7 +4,7 @@ Handover document for the request-replay project. Read this first, then
 `README.md`. Update it at the end of every phase.
 
 - **Project folder:** `checkout-replay/`
-- **Phase:** 5 complete — local browser demo for fork, fixed replay and regression-test export.
+- **Phase:** 6 complete — clean-checkout documentation and verification.
 - **Snapshot:** 2026-12-08.
 - **Workspace:** standalone folder, moved out of the shared project workspace on 2026-12-08.
 - **Runs with:** Node 24.23.0 (project-local), TypeScript 5.9, SQLite via
@@ -23,6 +23,7 @@ Handover document for the request-replay project. Read this first, then
 | 3 — Replay CLI | Replay a saved v1 trace through the real checkout flow, compare with the recording | Complete |
 | 4 — Fork, compare, fixed handler | Timing forks, run comparison, idempotent order write with UNIQUE(checkout_id) | Complete |
 | 5 — Browser demo | Local UI over replay/fork/compare, three actions, runnable regression-test export | Complete |
+| 6 — Clean-checkout docs | README quick start, walkthrough, reproducibility and export commands; verified from an isolated clone | Complete |
 
 ---
 
@@ -497,6 +498,57 @@ adjust those two imports after downloading it elsewhere.
 The server was left running with `npm run demo:web` at
 **http://127.0.0.1:4173** (listener PID recorded at startup). Nothing was
 deployed; the server binds loopback only.
+
+## Phase 6 — clean-checkout documentation and verification
+
+**Goal:** make `README.md` usable from a clean checkout and prove that its
+install, launch, demo-action and exported-test commands work with no existing
+`.data/` or `node_modules/`.
+
+### What changed
+
+- `README.md` rewritten around a clean checkout: supported Node version
+  (**24+**, tested **24.23.0**), exact `npm install` and `npm run demo:web`
+  commands, the localhost URL, and `npm run check` as the install check.
+- Added a walkthrough of the original duplicate failure, the 120 ms fork and the
+  fix under the original timing, with persisted-order / simulated-charge /
+  attempt counts for all three runs.
+- Added the reproducibility explanation: virtual clock (`VirtualScheduler`),
+  recorded provider responses (`ReplayPaymentProvider`), a fresh SQLite database
+  per run, and bijective ID normalization.
+- Documented the exported regression test from `.data/exports/`, with POSIX and
+  Windows PowerShell commands, the downloaded-copy workflow, and the expected
+  fixed/buggy results.
+- No runtime code changed in this phase.
+
+### Clean-checkout verification (2026-12-08)
+
+Base commit `059ea53`. The project was cloned into `.data/clean-checkout` (a Git
+clone contains no `.data/` or `node_modules/`) and driven with the README
+commands. Node 24.23.0 and npm 11.21.3 were supplied by the original workspace's
+`.tools/node`; the clean clone itself had no `.tools/`.
+
+| Check | Result |
+| --- | --- |
+| Clone contents | HEAD `059ea53`; no `.data`, no `node_modules`, no `.tools` |
+| `npm install` | exit 0; added 3 packages |
+| `npm run check` | exit 0; **27 pass, 0 fail** |
+| Launch on an empty `.data` | `DEMO_PORT=4180 npm run demo:web`; log reported the duplicate recording **generated at startup**; wrote `.data/traces/duplicate.json` and `.data/exports/regression-duplicate.test.ts` |
+| Initial `/api/state` | 2 orders, 2 charges, 2 provider calls, 2 attempts; latest comparison `baseline` with no difference |
+| Initial page (browser) | original counts `2 / 2 / 2 / 2`; comparison A 2 orders / 2 charges, B 2 orders / 2 charges |
+| Fork timing 120 ms (API and browser) | 1 order, 1 charge, 1 attempt, no `client.timeout`; first difference `events[2]`, highlighted row 3; original still 2 / 2 |
+| Replay with the fix (API and browser) | 1 order, 2 charges, 2 attempts; first difference `events[11]` (`order.created` vs `order.reused`); late attempt reuses the retry-created order; one insert write at 670 ms; original still 2 / 2 |
+| Invalid delays (`-1`, `1.5`, `abc`, `600001`) | HTTP 400 with `delayMs must be a whole number between 0 and 600000 milliseconds` |
+| `GET /api/export` | 200, `text/typescript; charset=utf-8`, `attachment; filename="regression-duplicate.test.ts"`; embedded `FIXTURE` and `REPLAY_HANDLER` switch present |
+| Server copy, fixed | `node --test .data/exports/regression-duplicate.test.ts` exit 0; `✔ duplicate checkout persists one order (fixed handler)` |
+| Server copy, POSIX buggy | `REPLAY_HANDLER=buggy node --test .data/exports/regression-duplicate.test.ts` exit 1; `2 !== 1` one-order assertion |
+| Downloaded copy | `curl` of `/api/export` into `.data/exports/downloaded-regression.test.ts`; fixed exit 0, buggy exit 1 with the same assertion |
+| Windows PowerShell buggy | `$env:REPLAY_HANDLER = "buggy"; node --test .data/exports/downloaded-regression.test.ts` exit 1; same `2 !== 1` assertion |
+| Browser console/network | no console messages; page, styles, script, state, fork and fixed requests all 200 |
+
+Verification used port **4180** via the documented `DEMO_PORT` override because
+the Phase 5 preview on 4173 was still serving. Afterward the 4180 server was
+stopped and the temporary clone removed; the original demo remains on 4173.
 
 ## Open issues
 
