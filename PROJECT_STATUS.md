@@ -4,7 +4,7 @@ Handover document for the request-replay project. Read this first, then
 `README.md`. Update it at the end of every phase.
 
 - **Project folder:** `checkout-replay/`
-- **Phase:** 3 complete — deterministic replay of a saved v1 trace.
+- **Phase:** 4 complete — timing forks, run comparison and the fixed handler.
 - **Snapshot:** 2026-12-08.
 - **Workspace:** standalone folder, moved out of the shared project workspace on 2026-12-08.
 - **Runs with:** Node 24.23.0 (project-local), TypeScript 5.9, SQLite via
@@ -21,7 +21,8 @@ Handover document for the request-replay project. Read this first, then
 | 2 — Trace recording | Versioned JSON traces for both scenarios, runtime validation, record/validate CLIs | Complete |
 | 2b — Relocation | Copied with Git history to a standalone workspace; checks, recordings and validation re-run there | Complete |
 | 3 — Replay CLI | Replay a saved v1 trace through the real checkout flow, compare with the recording | Complete |
-| 4 — Fix (not started) | Make checkout idempotent, stop the duplicate | Pending |
+| 4 — Fork, compare, fixed handler | Timing forks, run comparison, idempotent order write with UNIQUE(checkout_id) | Complete |
+| 5 — UI (not started) | Reuse the run comparison in the Phase 5 UI | Pending |
 
 ---
 
@@ -42,9 +43,11 @@ lives in `.tools/node` (gitignored); on a machine with Node 24+, only
 **Virtual scheduler.** All delays run on `VirtualScheduler`; `runUntil()` advances
 the clock, so runs are instant and millisecond-exact.
 
-**The bug is intentional.** `createBuggyHandler` (in `src/checkout.ts`) is the
-single handler for both scenarios. `orders` has no `UNIQUE(checkout_id)`. Do not
-fix either before the Phase 4 fix: Phase 3 replays the buggy flow as recorded.
+**The bug is intentional.** `createBuggyHandler` (in `src/checkout.ts`) and the
+buggy schema (`migrate(db)`, no `UNIQUE(checkout_id)`) are permanent replay
+fixtures: strict replay and the duplicate demo use them. Phase 4 adds
+`createFixedHandler` and `migrate(db, 'fixed')` alongside them; it does not
+change the buggy path. Payment idempotency is out of scope.
 
 ---
 
@@ -148,9 +151,14 @@ npm run trace:validate -- .data/traces/normal.json
 npm run trace:validate -- .data/traces/duplicate.json
 npm run replay -- .data/traces/normal.json
 npm run replay -- .data/traces/duplicate.json
+npm run fork -- .data/traces/duplicate.json 1 120 .data/traces/duplicate-fast.json
+npm run compare -- .data/traces/duplicate.json .data/traces/duplicate-fast.json
+npm run replay -- .data/traces/duplicate.json --handler fixed --out .data/traces/duplicate-fixed.json
 # any path / scenario:
 node src/cli/record.ts <normal|duplicate> <output.json>
-node src/cli/replay.ts <trace.json>
+node src/cli/replay.ts <trace.json> [--handler buggy|fixed] [--out <trace.json>]
+node src/cli/fork.ts <trace.json> <attemptNumber> <delayMs> <output.json>
+node src/cli/compare.ts <left.json> <right.json>
 ```
 
 ---
@@ -288,14 +296,129 @@ result.
 Not verified: no real payment provider and no network path; the replay supplies
 recorded references, so reference stability is a property of the recording.
 
+---
+
+## Phase 4 — timing forks, comparison, fixed handler
+
+**Goal:** explore changed payment timing, compare divergent runs as a normal
+operation, and stop duplicate order writes with a fixed handler — while keeping
+the buggy handler and schema for exact replay. Payment idempotency (charging
+once) is explicitly outside this phase.
+
+### Format extension (still v1)
+
+Fork traces carry an optional root block:
+
+```json
+"fork": {
+  "parentTraceId": "trc_...",
+  "overrides": [{ "attemptNumber": 1, "delayMs": 120 }]
+}
+```
+
+It is optional, so every Phase 1–3 recording still validates and replays
+strictly. `validateTrace` checks a non-empty parent id, a non-empty override
+list, integer attempt numbers and non-negative integer delays. Strict replay
+ignores the block (it describes provenance, not the run).
+
+### What was added
+
+- `src/cli/fork.ts` — `npm run fork`: validate the trace, attempt number, delay
+  and output path, run the buggy flow with one attempt's provider response
+  delayed, and write a new v1 trace carrying `fork` provenance. The delay is
+  measured from the moment that attempt calls the provider, so the scheduler —
+  not the CLI — decides timeout and retry.
+- `src/cli/compare.ts` — `npm run compare`: print the first timeline difference,
+  both runs' attempts, both runs' order writes, and each run's final order,
+  charge and provider-call counts. Divergent runs exit 0.
+- `src/compare.ts` — reusable `compareRuns()`, `firstTimelineDifference()` and
+  `summarizeRun()` for the Phase 5 UI. `compareRuns` never throws for a
+  difference; it returns structured per-run facts plus the field divergences.
+- `src/checkout.ts` — `createFixedHandler`: same flow and same provider calls, but
+  the order write is idempotent. The first attempt to resolve writes the order
+  (`order.created`); a later attempt receives that persisted row
+  (`order.reused`) instead of inserting a duplicate.
+- `src/db.ts` — `migrate(db, 'fixed')` adds
+  `CREATE UNIQUE INDEX orders_one_per_checkout ON orders(checkout_id)`.
+  `migrate(db)` keeps the buggy Phase 1 schema exactly.
+- `src/repository.ts` — `insertOrderOnce`: `INSERT ... ON CONFLICT(checkout_id)
+  DO NOTHING`, then reads and returns the existing order. It journals an orders
+  write only when a row was actually inserted.
+- `src/replay.ts` — one recorded-run engine with three modes: strict (buggy
+  handler, every request/response checked), fork (one delay override, recorded
+  calls may go unused) and fixed (fixed handler + schema, original payment
+  timing). Fork and fixed fail clearly when the run needs a provider response the
+  recording does not contain; strict replay keeps its Phase 3 mismatch behavior.
+- `src/cli/replay.ts` — `--handler fixed --out <path>` runs the fixed flow and
+  writes its trace; the default strict path is unchanged apart from printing the
+  provider charge count on its own line.
+- `tests/phase4.test.ts` — 7 checks (23 tests total).
+
+### Exact commands
+
+```sh
+# strict replay, buggy handler and schema (unchanged)
+npm run replay -- .data/traces/duplicate.json
+
+# fork: attempt 1 responds 120ms after it calls the provider
+npm run fork -- .data/traces/duplicate.json 1 120 .data/traces/duplicate-fast.json
+
+# compare two runs; a divergence is a normal result (exit 0)
+npm run compare -- .data/traces/duplicate.json .data/traces/duplicate-fast.json
+npm run compare -- .data/traces/duplicate.json .data/traces/duplicate-fixed.json
+
+# fixed handler, original trace input and payment timing
+npm run replay -- .data/traces/duplicate.json --handler fixed --out .data/traces/duplicate-fixed.json
+npm run replay -- .data/traces/normal.json --handler fixed --out .data/traces/normal-fixed.json
+```
+
+`fork` takes exactly four arguments. The attempt must be an integer ≥ 1 and must
+appear in the recording; the delay is an integer ≥ 0 ms; the output path may not
+resolve to the source trace (case-insensitive on Windows). `--out` is only
+accepted with `--handler fixed`. Every command opens a new database and prints
+its path.
+
+### Verification (2026-12-08, fresh database per case)
+
+| Case | Result |
+| --- | --- |
+| `npm run check` | exit 0; **23 pass, 0 fail** |
+| Strict duplicate, buggy handler | exit 0; 12 events, 2 provider calls, **2 charges, 2 orders** |
+| Fork duplicate, attempt 1 → 120 ms | exit 0; 6 events (0–120 ms), no `client.timeout`, **1 charge, 1 order**, 1 recorded call unused |
+| Fixed duplicate timing | exit 0; 12 events, **2 charges, 1 order**; attempts #1 (`pay_001`, timed out at 400) and #2 (`pay_002`) |
+| Fixed normal timing | exit 0; 6 events, **1 charge, 1 order**, 1 attempt |
+| Strict replay of the fork trace | exit 0; `Replay matches the recording`; 1 charge, 1 order |
+| Compare duplicate vs fork | exit 0; first difference `events[2]` (`client.timeout` at 400ms vs `provider.charged` at 120ms); orders A 2 / B 1; charges A 2 / B 1 |
+| Compare duplicate vs fixed | exit 0; first difference `events[11]` (`order.created` vs `order.reused`); orders A 2 / B 1; charges A 2 / B 2 |
+| Source traces after every command | byte-for-byte unchanged; SHA-256 normal `2b68006a…15d1`, duplicate `89331be4…be8d` before and after |
+
+In the fixed duplicate trace both attempts resolve to the same persisted order:
+
+```
+Persisted order: ord_613828a1d326 attempt 2 charge pay_002
+  670ms order.created: ord_613828a1d326 from attempt 2
+  900ms order.reused: ord_613828a1d326 from attempt 1 (existing order reused)
+Orders: 1; Charges: 2; Attempts: 2
+```
+
+The fixed database has one `orders` row and only one orders write in the
+journal. Automated checks also cover: fork refusing to overwrite its source,
+fork failing with `the run needs a provider response the recording cannot
+supply: attempt 2 called the provider after 1 recorded call(s)`, an unrecorded
+fork attempt, and a direct `insertOrderOnce` second call returning the existing
+row with no second journal write.
+
+Fixed traces are comparison artifacts: strict replay always uses the buggy
+handler, so strictly replaying a fixed trace reports a divergence by design.
+Fork traces are ordinary v1 traces and do replay strictly.
 
 ---
 
 ## Open issues
 
-1. **The duplicate is intentional.** Do not "clean it up" before the Phase 4
-   fix; `createBuggyHandler` and `src/db.ts` carry comments saying so. The
-   Phase 3 replay reproduces it faithfully.
+1. **The duplicate is intentional.** The buggy handler and schema stay for
+   strict replay and the duplicate demo; `createBuggyHandler` and `src/db.ts`
+   carry comments saying so. The fixed handler/schema are a separate path.
 2. **The provider charges per request** with no idempotency key, which is why
    `pay_001` and `pay_002` both exist. Part of the bug surface.
 3. **Trace format v1 is now an input format.** Additive fields are acceptable;
@@ -315,6 +438,14 @@ recorded references, so reference stability is a property of the recording.
    (`maxAttempts * (timeout + retry) + longest delay`) so a tampered timeout
    cannot hang the virtual clock. A trace whose recorded work ends after its
    `runUntilMs` is rejected as invalid input.
+10. **Payment idempotency is unresolved.** The fixed run persists one order but
+    still makes two charges (`pay_001`, `pay_002`). Charging once is a later
+    phase and needs an idempotency key at the provider boundary.
+11. **Fixed traces are not strict-replayable by design.** Strict replay keeps
+    the buggy handler; a fixed trace is meant for `npm run compare`.
+12. **Compare aligns events by position.** It reports the first event-level
+    difference rather than a semantic alignment of attempts; the structured
+    `compareRuns` result leaves room for richer alignment in the Phase 5 UI.
 
 ---
 
@@ -329,10 +460,15 @@ npm run check
 npm run record:duplicate
 npm run trace:validate -- .data/traces/duplicate.json
 npm run replay -- .data/traces/duplicate.json
+npm run fork -- .data/traces/duplicate.json 1 120 .data/traces/duplicate-fast.json
+npm run compare -- .data/traces/duplicate.json .data/traces/duplicate-fast.json
+npm run replay -- .data/traces/duplicate.json --handler fixed --out .data/traces/duplicate-fixed.json
 ```
 
 Start every later phase by reading this file, then `README.md`, then
 `src/trace.ts` (format + validation), `src/scenarios.ts` (execution + trace
-assembly), `src/checkout.ts` (flow + handler), `src/db.ts` (schema),
-`src/replay.ts` (replay execution + recorded provider) and `src/compare.ts`
-(normalization + divergence reporting).
+assembly), `src/checkout.ts` (buggy + fixed handlers), `src/db.ts` (buggy +
+fixed schema), `src/replay.ts` (strict/fork/fixed execution + recorded
+provider), `src/compare.ts` (normalization, `compareRuns`, divergence
+reporting), `src/cli/fork.ts` and `src/cli/compare.ts` (Phase 5 UI entry
+points).

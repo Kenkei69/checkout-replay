@@ -65,6 +65,15 @@ CREATE TABLE events (
 );
 `
 
-export function migrate(db: Db) {
+export type SchemaMode = 'buggy' | 'fixed'
+
+/**
+ * `buggy` keeps the Phase 1 schema exactly (no uniqueness on orders), so a
+ * strict replay and the duplicate demo are unchanged. `fixed` adds the Phase 4
+ * constraint: at most one persisted order per logical checkout. Payment
+ * idempotency is a separate concern and is not addressed by this index.
+ */
+export function migrate(db: Db, mode: SchemaMode = 'buggy') {
   db.exec(SCHEMA)
+  if (mode === 'fixed') db.exec('CREATE UNIQUE INDEX orders_one_per_checkout ON orders (checkout_id)')
 }

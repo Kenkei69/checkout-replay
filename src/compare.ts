@@ -298,3 +298,148 @@ function buildNormalizer(trace: CheckoutTrace): (text: string) => string {
   const ordered = replacements.sort((left, right) => right[0].length - left[0].length)
   return (text) => ordered.reduce((current, [id, token]) => current.split(id).join(token), text)
 }
+
+/* ------------------------- run-to-run comparison -------------------------- */
+
+export type RunAttempt = {
+  attemptNumber: number
+  startedAtMs: number
+  finishedAtMs: number | null
+  outcome: string
+  clientTimedOut: boolean
+  paymentReference: string | null
+}
+
+export type RunOrderWrite = {
+  atMs: number
+  action: string
+  orderId: string
+  attemptNumber: number | null
+}
+
+export type RunOrder = {
+  orderId: string
+  attemptNumber: number
+  chargeReference: string
+  createdAtMs: number
+}
+
+export type RunSummary = {
+  label: string
+  traceId: string
+  scenario: string
+  clientOutcome: string
+  attempts: RunAttempt[]
+  orderWrites: RunOrderWrite[]
+  orders: RunOrder[]
+  orderCount: number
+  chargeCount: number
+  providerCalls: number
+  duplicate: boolean
+}
+
+export type TimelineDifference = {
+  path: string
+  expected: unknown
+  actual: unknown
+}
+
+export type RunComparison = {
+  matches: boolean
+  firstTimelineDifference: TimelineDifference | null
+  expected: RunSummary
+  actual: RunSummary
+  divergences: Divergence[]
+}
+
+/** Per-run facts a comparison (or a later UI) can render without the traces. */
+export function summarizeRun(trace: CheckoutTrace, label: string): RunSummary {
+  const normalize = buildNormalizer(trace)
+  const orders = trace.database.finalState.orders
+  const orderById = new Map(orders.map((order) => [order.orderId, order]))
+
+  return {
+    label,
+    traceId: trace.metadata.traceId,
+    scenario: trace.scenario.name,
+    clientOutcome: trace.summary.clientOutcome,
+    attempts: [...trace.database.finalState.attempts]
+      .sort((left, right) => left.attemptNumber - right.attemptNumber)
+      .map((attempt) => ({
+        attemptNumber: attempt.attemptNumber,
+        startedAtMs: attempt.startedAtMs,
+        finishedAtMs: attempt.finishedAtMs,
+        outcome: attempt.outcome,
+        clientTimedOut: attempt.clientTimedOut,
+        paymentReference: attempt.paymentReference,
+      })),
+    orderWrites: trace.database.writes
+      .filter((write) => write.table === 'orders')
+      .map((write) => ({
+        atMs: write.atMs,
+        action: write.action,
+        orderId: normalize(write.key),
+        attemptNumber: orderById.get(write.key)?.attemptNumber ?? null,
+      })),
+    orders: orders.map((order) => ({
+      orderId: normalize(order.orderId),
+      attemptNumber: order.attemptNumber,
+      chargeReference: order.chargeReference,
+      createdAtMs: order.createdAtMs,
+    })),
+    orderCount: orders.length,
+    chargeCount: trace.database.finalState.charges.length,
+    providerCalls: trace.provider.calls.length,
+    duplicate: trace.summary.duplicate,
+  }
+}
+
+/**
+ * The earliest event-level difference between two runs, with both timelines'
+ * values. Details are ID-normalized so a fork's fresh checkout/order ids do not
+ * register as a difference.
+ */
+export function firstTimelineDifference(
+  expected: CheckoutTrace,
+  actual: CheckoutTrace,
+): TimelineDifference | null {
+  const normalizeExpected = buildNormalizer(expected)
+  const normalizeActual = buildNormalizer(actual)
+  const shared = Math.min(expected.events.length, actual.events.length)
+
+  for (let index = 0; index < shared; index += 1) {
+    const left = expected.events[index]!
+    const right = actual.events[index]!
+    const expectedDetail = normalizeExpected(left.detail)
+    const actualDetail = normalizeActual(right.detail)
+    if (left.atMs !== right.atMs || left.kind !== right.kind || expectedDetail !== actualDetail) {
+      return {
+        path: `events[${index}]`,
+        expected: { atMs: left.atMs, kind: left.kind, detail: expectedDetail },
+        actual: { atMs: right.atMs, kind: right.kind, detail: actualDetail },
+      }
+    }
+  }
+
+  if (expected.events.length !== actual.events.length) {
+    return { path: 'events.length', expected: expected.events.length, actual: actual.events.length }
+  }
+
+  return null
+}
+
+/**
+ * Run-to-run comparison for forks, fixed runs and (later) the Phase 5 UI.
+ * Divergent runs are normal: this never throws for a difference, it reports it.
+ */
+export function compareRuns(expected: CheckoutTrace, actual: CheckoutTrace): RunComparison {
+  const divergences = compareTraces(expected, actual)
+
+  return {
+    matches: divergences.length === 0,
+    firstTimelineDifference: firstTimelineDifference(expected, actual),
+    expected: summarizeRun(expected, 'A'),
+    actual: summarizeRun(actual, 'B'),
+    divergences,
+  }
+}

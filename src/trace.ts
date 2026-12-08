@@ -85,6 +85,15 @@ export type TraceSummary = {
   duplicate: boolean
 }
 
+/**
+ * Provenance for a forked trace. A fork is still a v1 trace: the field is
+ * optional, so every existing recording keeps validating and replaying.
+ */
+export type TraceFork = {
+  parentTraceId: string
+  overrides: { attemptNumber: number; delayMs: number }[]
+}
+
 export type CheckoutTrace = {
   format: typeof TRACE_FORMAT
   version: typeof TRACE_VERSION
@@ -94,6 +103,7 @@ export type CheckoutTrace = {
     generator: string
     clock: string
   }
+  fork?: TraceFork
   scenario: {
     name: string
     label: string
@@ -141,6 +151,7 @@ export type BuildTraceInput = {
   flow: { clientOutcome: string }
   dbFileName: string
   metadata: { traceId: string; recordedAt: string }
+  fork?: TraceFork
 }
 
 export function buildTrace(source: BuildTraceInput): CheckoutTrace {
@@ -188,6 +199,7 @@ export function buildTrace(source: BuildTraceInput): CheckoutTrace {
       generator: TRACE_GENERATOR,
       clock: 'VirtualScheduler milliseconds from checkout start',
     },
+    fork: source.fork,
     scenario: {
       name: source.scenario.name,
       label: source.scenario.label,
@@ -253,6 +265,24 @@ export function validateTrace(value: unknown): CheckoutTrace {
   requireString(metadata.traceId, 'metadata.traceId')
   requireIsoTimestamp(metadata.recordedAt, 'metadata.recordedAt')
   requireString(metadata.generator, 'metadata.generator')
+
+  if (root.fork !== undefined) {
+    const fork = requireObject(root.fork, 'fork')
+    requireString(fork.parentTraceId, 'fork.parentTraceId')
+    const overrides = requireArray(fork.overrides, 'fork.overrides')
+    if (overrides.length === 0) throw new TraceValidationError('must not be empty', 'fork.overrides')
+    const attempts = new Set<number>()
+    overrides.forEach((overrideValue, index) => {
+      const path = `fork.overrides[${index}]`
+      const override = requireObject(overrideValue, path)
+      const attemptNumber = requirePositiveInteger(override.attemptNumber, `${path}.attemptNumber`)
+      if (attempts.has(attemptNumber)) {
+        throw new TraceValidationError(`duplicate attempt number ${attemptNumber}`, `${path}.attemptNumber`)
+      }
+      attempts.add(attemptNumber)
+      requireNonNegativeInteger(override.delayMs, `${path}.delayMs`)
+    })
+  }
 
   const scenario = requireObject(root.scenario, 'scenario')
   requireString(scenario.name, 'scenario.name')
@@ -501,4 +531,16 @@ function requireIsoTimestamp(value: unknown, path: string): string {
   const parsed = Date.parse(text)
   if (Number.isNaN(parsed)) throw new TraceValidationError('expected an ISO-8601 timestamp', path)
   return text
+}
+
+function requirePositiveInteger(value: unknown, path: string): number {
+  const number = requirePositiveNumber(value, path)
+  if (!Number.isInteger(number)) throw new TraceValidationError(`expected an integer, found ${number}`, path)
+  return number
+}
+
+function requireNonNegativeInteger(value: unknown, path: string): number {
+  const number = requireNonNegativeNumber(value, path)
+  if (!Number.isInteger(number)) throw new TraceValidationError(`expected an integer, found ${number}`, path)
+  return number
 }

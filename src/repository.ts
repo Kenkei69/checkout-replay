@@ -123,6 +123,46 @@ export function insertOrder(
   recorder.write(input.at, 'orders', 'insert', input.id)
 }
 
+/**
+ * Phase 4 fixed-mode write: insert at most one order per logical checkout.
+ *
+ * `ON CONFLICT(checkout_id)` relies on the fixed schema's unique index. When
+ * another attempt already wrote the order, the existing row is returned, no
+ * second row is created and no write is journaled. Payment idempotency (not
+ * charging twice) is out of scope.
+ */
+export function insertOrderOnce(
+  db: Db,
+  recorder: Recorder,
+  input: {
+    id: string
+    checkoutId: string
+    attemptNumber: number
+    chargeReference: string
+    amount: number
+    status: string
+    at: number
+  },
+): { order: OrderRow; inserted: boolean } {
+  const result = db
+    .prepare(
+      `INSERT INTO orders (id, checkout_id, attempt_number, charge_reference, amount, status, created_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(checkout_id) DO NOTHING`,
+    )
+    .run(input.id, input.checkoutId, input.attemptNumber, input.chargeReference, input.amount, input.status, input.at)
+
+  const inserted = Number(result.changes) > 0
+  if (inserted) recorder.write(input.at, 'orders', 'insert', input.id)
+
+  const order = db.prepare('SELECT * FROM orders WHERE checkout_id = ?').get(input.checkoutId) as unknown as
+    | OrderRow
+    | undefined
+  if (!order) throw new Error(`No order persisted for checkout ${input.checkoutId}`)
+
+  return { order, inserted }
+}
+
 export function logEvent(
   db: Db,
   recorder: Recorder,

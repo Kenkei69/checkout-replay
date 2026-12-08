@@ -3,7 +3,7 @@
 A small local checkout app that reproduces a **duplicate order after a payment
 timeout retry**. One logical checkout id, two attempts, two confirmed orders.
 
-Phases 1–3 of the request-replay project. Everything runs locally on SQLite with
+Phases 1–4 of the request-replay project. Everything runs locally on SQLite with
 a simulated payment provider: no accounts, no credentials, no network calls, no
 real payments, no deployment.
 
@@ -31,6 +31,9 @@ On a machine that already has Node 24+, skip the installer and run `npm install`
 | `npm run record:duplicate` | Record a duplicate run to `.data/traces/duplicate.json` |
 | `npm run trace:validate -- <path>` | Validate a trace file at runtime |
 | `npm run replay -- <path>` | Replay a saved trace and compare it with the recording |
+| `npm run fork -- <path> <attempt> <delayMs> <out>` | Re-run with one attempt's provider delay changed; writes a fork trace |
+| `npm run compare -- <a> <b>` | First timeline difference, attempts, order writes and both order counts |
+| `npm run replay -- <path> --handler fixed --out <path>` | Fixed handler: one order per checkout, charges still per attempt |
 | `npm test` | Automated checks for both scenarios and traces |
 | `npm run typecheck` | Strict TypeScript, no emit |
 | `npm run check` | Typecheck + tests |
@@ -145,9 +148,11 @@ src/
   cli/demo.ts          documented scenario command
   cli/record.ts        record a scenario to a versioned JSON trace
   cli/validate-trace.ts  validate a trace file at runtime
-  cli/replay.ts        replay a saved trace and compare it with the recording
-  compare.ts           normalized recording-vs-replay comparison
-  replay.ts            replay execution + recorded provider responses
+  cli/replay.ts        strict or fixed replay of a saved trace
+  cli/fork.ts          fork one attempt's provider delay into a new trace
+  cli/compare.ts       compare two runs without failing on divergence
+  compare.ts           normalized comparison + reusable compareRuns()
+  replay.ts            strict/fork/fixed execution + recorded provider
   checkout.ts          client retry flow + buggy handler
   db.ts                SQLite schema (no unique checkout id)
   provider.ts          simulated provider + timing behaviours

@@ -7,6 +7,7 @@ import {
   createCheckout,
   getAttempt,
   insertOrder,
+  insertOrderOnce,
   logEvent,
   markAttemptTimedOut,
   startAttempt,
@@ -100,6 +101,69 @@ export function createBuggyHandler(deps: CheckoutDeps): AttemptHandler {
       at: scheduler.now(),
       kind: 'order.created',
       detail: `${orderId} from attempt ${input.attemptNumber}${late ? ' (late duplicate)' : ''}`,
+    })
+  }
+
+  return { start }
+}
+
+/**
+ * Phase 4 fixed handler: the same client flow and the same provider calls, but
+ * the order write is idempotent per logical checkout. Combined with the fixed
+ * schema's UNIQUE(checkout_id), a second attempt that resolves after the first
+ * order was persisted gets that existing order back instead of inserting a
+ * duplicate. It still charges both attempts: payment idempotency is a separate
+ * problem and is deliberately not addressed here.
+ */
+export function createFixedHandler(deps: CheckoutDeps): AttemptHandler {
+  const { db, provider, scheduler, recorder } = deps
+
+  async function start(input: AttemptInput): Promise<void> {
+    const attemptId = attemptIdFor(input.checkoutId, input.attemptNumber)
+
+    startAttempt(db, recorder, {
+      id: attemptId,
+      checkoutId: input.checkoutId,
+      attemptNumber: input.attemptNumber,
+      at: scheduler.now(),
+    })
+    logEvent(db, recorder, {
+      checkoutId: input.checkoutId,
+      at: scheduler.now(),
+      kind: 'attempt.started',
+      detail: `attempt ${input.attemptNumber} charges ${input.amount}`,
+    })
+
+    const charge = await provider.charge(input)
+    const late = getAttempt(db, attemptId)?.client_timed_out === 1
+
+    completeAttempt(db, recorder, { id: attemptId, at: scheduler.now(), reference: charge.reference })
+    logEvent(db, recorder, {
+      checkoutId: input.checkoutId,
+      at: scheduler.now(),
+      kind: 'attempt.succeeded',
+      detail: late
+        ? `attempt ${input.attemptNumber} answered after the client timed out`
+        : `attempt ${input.attemptNumber} answered`,
+    })
+
+    const orderId = `ord_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
+    const { order, inserted } = insertOrderOnce(db, recorder, {
+      id: orderId,
+      checkoutId: input.checkoutId,
+      attemptNumber: input.attemptNumber,
+      chargeReference: charge.reference,
+      amount: input.amount,
+      status: 'confirmed',
+      at: scheduler.now(),
+    })
+    logEvent(db, recorder, {
+      checkoutId: input.checkoutId,
+      at: scheduler.now(),
+      kind: inserted ? 'order.created' : 'order.reused',
+      detail: inserted
+        ? `${order.id} from attempt ${input.attemptNumber}${late ? ' (late duplicate)' : ''}`
+        : `${order.id} from attempt ${input.attemptNumber} (existing order reused)`,
     })
   }
 
