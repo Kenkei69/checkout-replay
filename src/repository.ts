@@ -1,4 +1,5 @@
 import type { Db } from './db.ts'
+import type { Recorder } from './recorder.ts'
 
 export type CheckoutRow = { id: string; amount: number; created_at_ms: number }
 
@@ -54,30 +55,35 @@ export function attemptIdFor(checkoutId: string, attemptNumber: number): string 
   return `${checkoutId}_a${attemptNumber}`
 }
 
-export function createCheckout(db: Db, input: { id: string; amount: number; at: number }) {
+export function createCheckout(db: Db, recorder: Recorder, input: { id: string; amount: number; at: number }) {
   db.prepare('INSERT INTO checkouts (id, amount, created_at_ms) VALUES (?, ?, ?)').run(input.id, input.amount, input.at)
+  recorder.write(input.at, 'checkouts', 'insert', input.id)
 }
 
 export function startAttempt(
   db: Db,
+  recorder: Recorder,
   input: { id: string; checkoutId: string; attemptNumber: number; at: number },
 ) {
   db.prepare(
     `INSERT INTO payment_attempts (id, checkout_id, attempt_number, started_at_ms, outcome)
      VALUES (?, ?, ?, ?, 'pending')`,
   ).run(input.id, input.checkoutId, input.attemptNumber, input.at)
+  recorder.write(input.at, 'payment_attempts', 'insert', input.id)
 }
 
-export function markAttemptTimedOut(db: Db, attemptId: string) {
-  db.prepare('UPDATE payment_attempts SET client_timed_out = 1 WHERE id = ?').run(attemptId)
+export function markAttemptTimedOut(db: Db, recorder: Recorder, input: { attemptId: string; at: number }) {
+  db.prepare('UPDATE payment_attempts SET client_timed_out = 1 WHERE id = ?').run(input.attemptId)
+  recorder.write(input.at, 'payment_attempts', 'update', input.attemptId)
 }
 
-export function completeAttempt(db: Db, input: { id: string; at: number; reference: string }) {
+export function completeAttempt(db: Db, recorder: Recorder, input: { id: string; at: number; reference: string }) {
   db.prepare(
     `UPDATE payment_attempts
      SET outcome = 'succeeded', finished_at_ms = ?, payment_reference = ?
      WHERE id = ?`,
   ).run(input.at, input.reference, input.id)
+  recorder.write(input.at, 'payment_attempts', 'update', input.id)
 }
 
 export function getAttempt(db: Db, attemptId: string): AttemptRow | undefined {
@@ -86,16 +92,19 @@ export function getAttempt(db: Db, attemptId: string): AttemptRow | undefined {
 
 export function recordCharge(
   db: Db,
+  recorder: Recorder,
   input: { id: string; checkoutId: string; attemptNumber: number; reference: string; amount: number; at: number },
 ) {
   db.prepare(
     `INSERT INTO charges (id, checkout_id, attempt_number, reference, amount, charged_at_ms)
      VALUES (?, ?, ?, ?, ?, ?)`,
   ).run(input.id, input.checkoutId, input.attemptNumber, input.reference, input.amount, input.at)
+  recorder.write(input.at, 'charges', 'insert', input.id)
 }
 
 export function insertOrder(
   db: Db,
+  recorder: Recorder,
   input: {
     id: string
     checkoutId: string
@@ -111,17 +120,24 @@ export function insertOrder(
     `INSERT INTO orders (id, checkout_id, attempt_number, charge_reference, amount, status, created_at_ms)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
   ).run(input.id, input.checkoutId, input.attemptNumber, input.chargeReference, input.amount, input.status, input.at)
+  recorder.write(input.at, 'orders', 'insert', input.id)
 }
 
-export function logEvent(db: Db, input: { checkoutId: string; at: number; kind: string; detail: string }) {
+export function logEvent(
+  db: Db,
+  recorder: Recorder,
+  input: { checkoutId: string; at: number; kind: string; detail: string },
+) {
   db.prepare('INSERT INTO events (checkout_id, at_ms, kind, detail) VALUES (?, ?, ?, ?)').run(
     input.checkoutId,
     input.at,
     input.kind,
     input.detail,
   )
+  recorder.event(input.at, input.kind, input.detail)
 }
 
+/** Reads what SQLite actually persisted for this checkout, for the trace. */
 export function summarize(db: Db): ScenarioReport {
   const checkout = db
     .prepare('SELECT * FROM checkouts ORDER BY created_at_ms DESC, rowid DESC LIMIT 1')

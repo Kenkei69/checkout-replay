@@ -10,6 +10,9 @@
   "scripts": {
     "demo:normal": "node src/cli/demo.ts normal",
     "demo:duplicate": "node src/cli/demo.ts duplicate",
+    "record:normal": "node src/cli/record.ts normal .data/traces/normal.json",
+    "record:duplicate": "node src/cli/record.ts duplicate .data/traces/duplicate.json",
+    "trace:validate": "node src/cli/validate-trace.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"tests/**/*.test.ts\"",
     "check": "npm run typecheck && npm test"

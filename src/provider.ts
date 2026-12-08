@@ -1,4 +1,5 @@
 import type { Db } from './db.ts'
+import type { Recorder } from './recorder.ts'
 import { logEvent, recordCharge } from './repository.ts'
 import type { VirtualScheduler } from './scheduler.ts'
 
@@ -44,12 +45,14 @@ export class SimulatedPaymentProvider {
   private db: Db
   private scheduler: VirtualScheduler
   private behaviour: ProviderBehaviour
+  private recorder: Recorder
   private sequence = 0
 
-  constructor(db: Db, scheduler: VirtualScheduler, behaviour: ProviderBehaviour) {
+  constructor(db: Db, scheduler: VirtualScheduler, behaviour: ProviderBehaviour, recorder: Recorder) {
     this.db = db
     this.scheduler = scheduler
     this.behaviour = behaviour
+    this.recorder = recorder
   }
 
   async charge(input: ChargeInput): Promise<ChargeReceipt> {
@@ -57,12 +60,26 @@ export class SimulatedPaymentProvider {
     // pay_001 even when its response arrives after the retry's.
     this.sequence += 1
     const reference = `pay_${String(this.sequence).padStart(3, '0')}`
+    const callId = `call_${this.sequence}`
     const delay = this.behaviour.delayFor(input.attemptNumber)
+
+    this.recorder.startProviderCall({
+      callId,
+      attemptNumber: input.attemptNumber,
+      request: {
+        checkoutId: input.checkoutId,
+        amount: input.amount,
+        delayMs: delay,
+        requestedAtMs: this.scheduler.now(),
+      },
+    })
+
     await this.scheduler.sleep(delay)
 
     const at = this.scheduler.now()
+    this.recorder.finishProviderCall(callId, { reference, chargedAtMs: at, status: 'captured' })
 
-    recordCharge(this.db, {
+    recordCharge(this.db, this.recorder, {
       id: `chg_${reference}`,
       checkoutId: input.checkoutId,
       attemptNumber: input.attemptNumber,
@@ -70,7 +87,7 @@ export class SimulatedPaymentProvider {
       amount: input.amount,
       at,
     })
-    logEvent(this.db, {
+    logEvent(this.db, this.recorder, {
       checkoutId: input.checkoutId,
       at,
       kind: 'provider.charged',

@@ -1,5 +1,6 @@
 import type { Db } from './db.ts'
 import type { SimulatedPaymentProvider } from './provider.ts'
+import type { Recorder } from './recorder.ts'
 import {
   attemptIdFor,
   completeAttempt,
@@ -11,9 +12,11 @@ import {
   startAttempt,
 } from './repository.ts'
 import type { VirtualScheduler } from './scheduler.ts'
+import type { CheckoutInput } from './trace.ts'
 
 export const CLIENT_TIMEOUT_MS = 400
 export const RETRY_DELAY_MS = 150
+export const MAX_ATTEMPTS = 2
 
 export type AttemptInput = {
   checkoutId: string
@@ -29,6 +32,7 @@ export type CheckoutDeps = {
   db: Db
   provider: SimulatedPaymentProvider
   scheduler: VirtualScheduler
+  recorder: Recorder
 }
 
 /**
@@ -49,18 +53,18 @@ export type CheckoutDeps = {
  * with a unique constraint. Do not fix it here: later phases demo the fix.
  */
 export function createBuggyHandler(deps: CheckoutDeps): AttemptHandler {
-  const { db, provider, scheduler } = deps
+  const { db, provider, scheduler, recorder } = deps
 
   async function start(input: AttemptInput): Promise<void> {
     const attemptId = attemptIdFor(input.checkoutId, input.attemptNumber)
 
-    startAttempt(db, {
+    startAttempt(db, recorder, {
       id: attemptId,
       checkoutId: input.checkoutId,
       attemptNumber: input.attemptNumber,
       at: scheduler.now(),
     })
-    logEvent(db, {
+    logEvent(db, recorder, {
       checkoutId: input.checkoutId,
       at: scheduler.now(),
       kind: 'attempt.started',
@@ -71,8 +75,8 @@ export function createBuggyHandler(deps: CheckoutDeps): AttemptHandler {
     const charge = await provider.charge(input)
     const late = getAttempt(db, attemptId)?.client_timed_out === 1
 
-    completeAttempt(db, { id: attemptId, at: scheduler.now(), reference: charge.reference })
-    logEvent(db, {
+    completeAttempt(db, recorder, { id: attemptId, at: scheduler.now(), reference: charge.reference })
+    logEvent(db, recorder, {
       checkoutId: input.checkoutId,
       at: scheduler.now(),
       kind: 'attempt.succeeded',
@@ -82,7 +86,7 @@ export function createBuggyHandler(deps: CheckoutDeps): AttemptHandler {
     })
 
     const orderId = `ord_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
-    insertOrder(db, {
+    insertOrder(db, recorder, {
       id: orderId,
       checkoutId: input.checkoutId,
       attemptNumber: input.attemptNumber,
@@ -91,7 +95,7 @@ export function createBuggyHandler(deps: CheckoutDeps): AttemptHandler {
       status: 'confirmed',
       at: scheduler.now(),
     })
-    logEvent(db, {
+    logEvent(db, recorder, {
       checkoutId: input.checkoutId,
       at: scheduler.now(),
       kind: 'order.created',
@@ -116,28 +120,29 @@ export type FlowResult = {
  * and a fresh retry that deliberately reuses the same id.
  */
 export async function runCheckoutFlow(
-  deps: Pick<CheckoutDeps, 'db' | 'scheduler'> & { handler: AttemptHandler },
-  options: { amount: number },
+  deps: Pick<CheckoutDeps, 'db' | 'scheduler' | 'recorder'> & { handler: AttemptHandler },
+  options: { input: CheckoutInput },
 ): Promise<FlowResult> {
-  const { db, scheduler, handler } = deps
+  const { db, scheduler, recorder, handler } = deps
+  const amount = options.input.amount
   const checkoutId = `chk_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`
 
-  createCheckout(db, { id: checkoutId, amount: options.amount, at: scheduler.now() })
-  logEvent(db, {
+  createCheckout(db, recorder, { id: checkoutId, amount, at: scheduler.now() })
+  logEvent(db, recorder, {
     checkoutId,
     at: scheduler.now(),
     kind: 'checkout.created',
-    detail: `checkout ${checkoutId} for ${options.amount}`,
+    detail: `checkout ${checkoutId} for ${amount} ${options.input.currency}`,
   })
 
   const firstOutcome = await withClientTimeout(
     deps,
     checkoutId,
     1,
-    handler.start({ checkoutId, attemptNumber: 1, amount: options.amount }),
+    handler.start({ checkoutId, attemptNumber: 1, amount }),
   )
   if (firstOutcome === 'settled') {
-    logEvent(db, {
+    logEvent(db, recorder, {
       checkoutId,
       at: scheduler.now(),
       kind: 'checkout.completed',
@@ -146,7 +151,7 @@ export async function runCheckoutFlow(
     return { checkoutId, clientOutcome: 'settled', attempts: 1, retried: false }
   }
 
-  logEvent(db, {
+  logEvent(db, recorder, {
     checkoutId,
     at: scheduler.now(),
     kind: 'client.timeout',
@@ -154,7 +159,7 @@ export async function runCheckoutFlow(
   })
   await scheduler.sleep(RETRY_DELAY_MS)
 
-  logEvent(db, {
+  logEvent(db, recorder, {
     checkoutId,
     at: scheduler.now(),
     kind: 'retry.started',
@@ -164,10 +169,10 @@ export async function runCheckoutFlow(
     deps,
     checkoutId,
     2,
-    handler.start({ checkoutId, attemptNumber: 2, amount: options.amount }),
+    handler.start({ checkoutId, attemptNumber: 2, amount }),
   )
 
-  logEvent(db, {
+  logEvent(db, recorder, {
     checkoutId,
     at: scheduler.now(),
     kind: 'checkout.completed',
@@ -183,7 +188,7 @@ export async function runCheckoutFlow(
  * attributable.
  */
 async function withClientTimeout(
-  deps: Pick<CheckoutDeps, 'db' | 'scheduler'>,
+  deps: Pick<CheckoutDeps, 'db' | 'scheduler' | 'recorder'>,
   checkoutId: string,
   attemptNumber: number,
   work: Promise<void>,
@@ -196,7 +201,10 @@ async function withClientTimeout(
   const outcome = await Promise.race([settled, timeout])
 
   if (outcome === 'timed_out') {
-    markAttemptTimedOut(deps.db, attemptIdFor(checkoutId, attemptNumber))
+    markAttemptTimedOut(deps.db, deps.recorder, {
+      attemptId: attemptIdFor(checkoutId, attemptNumber),
+      at: deps.scheduler.now(),
+    })
   }
 
   return outcome
