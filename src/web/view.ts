@@ -43,6 +43,14 @@ export type OrderView = {
   createdAtMs: number
 }
 
+export type ChargeView = {
+  chargeId: string
+  attemptNumber: number
+  reference: string
+  amount: number
+  chargedAtMs: number
+}
+
 export type OrderWriteView = { atMs: number; action: string; orderId: string; attemptNumber: number | null }
 
 export type RunView = {
@@ -50,11 +58,15 @@ export type RunView = {
   scenario: string
   scenarioLabel: string
   clientOutcome: string
+  checkoutId: string
+  amount: number
+  currency: string
   settings: TraceSettings
   events: EventView[]
   calls: CallView[]
   attempts: AttemptView[]
   orders: OrderView[]
+  charges: ChargeView[]
   orderWrites: OrderWriteView[]
   orderCount: number
   chargeCount: number
@@ -88,6 +100,9 @@ export function buildRunView(trace: CheckoutTrace, label: string): RunView {
     scenario: trace.scenario.name,
     scenarioLabel: `${label} · ${trace.scenario.label}`,
     clientOutcome: trace.summary.clientOutcome,
+    checkoutId: trace.scenario.checkout.id,
+    amount: trace.scenario.checkout.amount,
+    currency: trace.scenario.checkout.currency,
     settings: trace.scenario.settings,
     events: trace.events.map((event) => ({
       seq: event.seq,
@@ -120,6 +135,13 @@ export function buildRunView(trace: CheckoutTrace, label: string): RunView {
       amount: order.amount,
       status: order.status,
       createdAtMs: order.createdAtMs,
+    })),
+    charges: trace.database.finalState.charges.map((charge) => ({
+      chargeId: charge.chargeId,
+      attemptNumber: charge.attemptNumber,
+      reference: charge.reference,
+      amount: charge.amount,
+      chargedAtMs: charge.chargedAtMs,
     })),
     orderWrites: trace.database.writes
       .filter((write) => write.table === 'orders')

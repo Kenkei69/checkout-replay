@@ -4,7 +4,7 @@ Handover document for the request-replay project. Read this first, then
 `README.md`. Update it at the end of every phase.
 
 - **Project folder:** `checkout-replay/` (the root of this checkout)
-- **Phase:** 6 complete — clean-checkout documentation and verification.
+- **Phase:** 7 complete — incident-lab frontend redesign. Hosted demo still pending.
 - **Snapshot:** 2026-12-08.
 - **Workspace:** standalone folder, moved out of the shared project workspace on 2026-12-08.
 - **Runs with:** Node 24.23.0 (project-local), TypeScript 5.9, SQLite via
@@ -24,6 +24,7 @@ Handover document for the request-replay project. Read this first, then
 | 4 — Fork, compare, fixed handler | Timing forks, run comparison, idempotent order write with UNIQUE(checkout_id) | Complete |
 | 5 — Browser demo | Local UI over replay/fork/compare, three actions, runnable regression-test export | Complete |
 | 6 — Clean-checkout docs | README quick start, walkthrough, reproducibility and export commands; verified from an isolated clone | Complete |
+| 7 — Incident-lab frontend | Responsive incident-lab page over the same replay engine: hero incident timeline, pinned original beside the latest run, separate order and charge metrics, highlighted first difference, disclosures for provider calls, raw IDs and database rows | Complete |
 
 ---
 
