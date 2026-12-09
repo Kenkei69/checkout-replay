@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: checkout-replay
+    runtime: node
+    plan: free
+    buildCommand: npm ci
+    startCommand: node src/hosted.ts
+    healthCheckPath: /api/state
+    envVars:
+      - key: NODE_VERSION
+        value: 24.23.0

@@ -16,11 +16,33 @@ import {
 const WEB_ROOT = fileURLToPath(new URL('.', import.meta.url))
 const DEFAULT_PORT = 4173
 const MAX_DELAY_MS = 600_000
+const MAX_BODY_BYTES = 10_000
+
+/** Hosted mode bounds: no files, one comparison per visitor, capped work. */
+const SESSION_COOKIE = 'cr_session'
+const MAX_SESSIONS = 500
+const SESSION_TTL_MS = 60 * 60 * 1000
+const MAX_RUNS_PER_MINUTE = 30
+
+const SECURITY_HEADERS: Record<string, string> = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+}
 
 type LatestComparison = {
   kind: ComparisonKind
   label: string
   comparison: ComparisonView
+}
+
+type Session = {
+  latest: LatestComparison
+  createdAt: number
+  runTimes: number[]
 }
 
 export type DemoInfo = {
@@ -50,8 +72,10 @@ type DemoState = {
   root: string
   recording: CheckoutTrace
   recordingPath: string
-  exportPath: string
+  exportPath: string | null
   latest: LatestComparison
+  sessions: Map<string, Session>
+  hosted: boolean
   runCounter: number
 }
 
@@ -68,21 +92,27 @@ class HttpError extends Error {
 /* ------------------------------- startup ---------------------------------- */
 
 /**
- * Starts the local demo on 127.0.0.1. On an empty `.data` directory it records
- * the synthetic duplicate trace first, so the page always has an original run.
+ * Starts the demo on a loopback port, or in hosted mode when `hosted` is true.
+ *
+ * Hosted mode keeps the same API and page but writes nothing to disk: the
+ * original recording is generated in memory, every run uses an in-memory
+ * SQLite database, and each visitor's latest comparison is stored under a
+ * session cookie so one visitor cannot see another's run.
  */
 export async function startDemoServer(options: {
   root: string
   port?: number
   host?: string
+  hosted?: boolean
 }): Promise<DemoServerHandle> {
   const root = options.root
+  const hosted = options.hosted === true
   const host = options.host ?? '127.0.0.1'
   const port = options.port ?? DEFAULT_PORT
 
-  const recordingInfo = await ensureDuplicateRecording(root)
-  const exportPath = join(root, '.data', 'exports', EXPORT_FILENAME)
-  writeExport(exportPath, recordingInfo.trace)
+  const recordingInfo = await ensureDuplicateRecording(root, hosted)
+  const exportPath = hosted ? null : join(root, '.data', 'exports', EXPORT_FILENAME)
+  if (exportPath) writeExport(exportPath, recordingInfo.trace)
 
   const baseline = buildComparisonView(
     'baseline',
@@ -96,6 +126,8 @@ export async function startDemoServer(options: {
     recordingPath: recordingInfo.path,
     exportPath,
     latest: { kind: 'baseline', label: baseline.label, comparison: baseline },
+    sessions: new Map(),
+    hosted,
     runCounter: 0,
   }
 
@@ -120,14 +152,14 @@ export async function startDemoServer(options: {
   const address = server.address()
   if (!address || typeof address === 'string') throw new Error('the demo server did not bind to a TCP port')
   const url = `http://${host}:${address.port}`
-  const exportRelative = toWebPath(relative(root, exportPath))
+  const exportRelative = exportLocation(state)
 
   return {
     server,
     url,
     info: {
       recording: {
-        path: toWebPath(relative(root, recordingInfo.path)),
+        path: recordingInfo.path,
         generated: recordingInfo.generated,
         traceId: recordingInfo.trace.metadata.traceId,
         orderCount: recordingInfo.trace.summary.orderCount,
@@ -151,7 +183,13 @@ export async function startDemoServer(options: {
 
 async function ensureDuplicateRecording(
   root: string,
+  hosted: boolean,
 ): Promise<{ trace: CheckoutTrace; path: string; generated: boolean }> {
+  if (hosted) {
+    const execution = await executeScenario('duplicate', ':memory:')
+    return { trace: parseTrace(JSON.stringify(execution.trace)), path: 'synthetic duplicate recording', generated: true }
+  }
+
   const dataDir = join(root, '.data')
   mkdirSync(dataDir, { recursive: true })
   const path = join(dataDir, 'traces', 'duplicate.json')
@@ -175,12 +213,80 @@ function writeExport(path: string, trace: CheckoutTrace): void {
   writeFileSync(path, buildRegressionTest(trace), 'utf8')
 }
 
+/** Where the export lives, as the page should show it. */
+function exportLocation(state: DemoState): string {
+  if (state.exportPath === null) return EXPORT_FILENAME
+  return toWebPath(relative(state.root, state.exportPath))
+}
+
+/** A run's database. Hosted runs never touch the filesystem. */
 function nextDatabase(state: DemoState, kind: string): string {
   state.runCounter += 1
+  if (state.hosted) return ':memory:'
+
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   const dataDir = join(state.root, '.data')
   mkdirSync(dataDir, { recursive: true })
   return join(dataDir, `web-${kind}-${stamp}-${process.pid}-${state.runCounter}.sqlite`)
+}
+
+/* -------------------------------- sessions -------------------------------- */
+
+function readCookie(request: IncomingMessage, name: string): string | null {
+  const header = request.headers.cookie
+  if (!header) return null
+
+  for (const part of header.split(';')) {
+    const separator = part.indexOf('=')
+    if (separator === -1) continue
+    if (part.slice(0, separator).trim() !== name) continue
+    try {
+      return decodeURIComponent(part.slice(separator + 1).trim())
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+function pruneSessions(state: DemoState, now: number): void {
+  for (const [id, session] of state.sessions) {
+    if (now - session.createdAt > SESSION_TTL_MS) state.sessions.delete(id)
+  }
+  // Map keeps insertion order, so the first keys are the oldest sessions.
+  while (state.sessions.size > MAX_SESSIONS) {
+    const oldest = state.sessions.keys().next()
+    if (oldest.done) break
+    state.sessions.delete(oldest.value)
+  }
+}
+
+function sessionFor(state: DemoState, request: IncomingMessage, response: ServerResponse): Session {
+  const now = Date.now()
+  const id = readCookie(request, SESSION_COOKIE)
+  const existing = id === null ? undefined : state.sessions.get(id)
+
+  if (existing && now - existing.createdAt <= SESSION_TTL_MS) return existing
+
+  const session: Session = { latest: state.latest, createdAt: now, runTimes: [] }
+  const sessionId = crypto.randomUUID()
+  state.sessions.set(sessionId, session)
+  pruneSessions(state, now)
+
+  const secure = request.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''
+  response.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE}=${sessionId}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}${secure}`,
+  )
+  return session
+}
+
+/** Caps how much engine work one visitor can request per minute. */
+function allowRun(session: Session, now: number): boolean {
+  session.runTimes = session.runTimes.filter((at) => now - at < 60_000)
+  if (session.runTimes.length >= MAX_RUNS_PER_MINUTE) return false
+  session.runTimes.push(now)
+  return true
 }
 
 /* -------------------------------- requests -------------------------------- */
@@ -204,12 +310,15 @@ async function handleRequest(
   }
 
   if (method === 'GET' && path === '/api/state') {
-    const exportRelative = toWebPath(relative(state.root, state.exportPath))
+    const session = state.hosted ? sessionFor(state, request, response) : null
+    const latest = session?.latest ?? state.latest
+    const exportRelative = exportLocation(state)
+
     return sendJson(response, 200, {
       original: buildRunView(state.recording, 'A · original'),
-      latest: state.latest.comparison,
+      latest: latest.comparison,
       recording: {
-        path: toWebPath(relative(state.root, state.recordingPath)),
+        path: state.hosted ? state.recordingPath : toWebPath(relative(state.root, state.recordingPath)),
         traceId: state.recording.metadata.traceId,
         generated: false,
       },
@@ -223,6 +332,11 @@ async function handleRequest(
   }
 
   if (method === 'POST' && path === '/api/fork') {
+    const session = state.hosted ? sessionFor(state, request, response) : null
+    if (session && !allowRun(session, Date.now())) {
+      throw new HttpError(429, 'too many runs from this browser; wait a minute and try again')
+    }
+
     const delayMs = readDelay(await readJsonBody(request))
     const forked = await forkTrace(state.recording, nextDatabase(state, 'fork'), 1, delayMs)
     const comparison = buildComparisonView(
@@ -231,11 +345,18 @@ async function handleRequest(
       state.recording,
       forked.trace,
     )
-    state.latest = { kind: 'fork', label: comparison.label, comparison }
+    const latest = { kind: 'fork' as const, label: comparison.label, comparison }
+    if (session) session.latest = latest
+    else state.latest = latest
     return sendJson(response, 200, { comparison })
   }
 
   if (method === 'POST' && path === '/api/fixed') {
+    const session = state.hosted ? sessionFor(state, request, response) : null
+    if (session && !allowRun(session, Date.now())) {
+      throw new HttpError(429, 'too many runs from this browser; wait a minute and try again')
+    }
+
     // Always the pinned original recording and its payment timing, never the
     // latest fork.
     const fixed = await replayFixed(state.recording, nextDatabase(state, 'fixed'))
@@ -245,15 +366,17 @@ async function handleRequest(
       state.recording,
       fixed.trace,
     )
-    state.latest = { kind: 'fixed', label: comparison.label, comparison }
+    const latest = { kind: 'fixed' as const, label: comparison.label, comparison }
+    if (session) session.latest = latest
+    else state.latest = latest
     return sendJson(response, 200, { comparison })
   }
 
   if (method === 'GET' && path === '/api/export') {
     const content = buildRegressionTest(state.recording)
-    mkdirSync(dirname(state.exportPath), { recursive: true })
-    writeFileSync(state.exportPath, content, 'utf8')
+    if (state.exportPath) writeExport(state.exportPath, state.recording)
     response.writeHead(200, {
+      ...SECURITY_HEADERS,
       'Content-Type': 'text/typescript; charset=utf-8',
       'Content-Disposition': `attachment; filename="${EXPORT_FILENAME}"`,
       'Content-Length': Buffer.byteLength(content),
@@ -284,7 +407,7 @@ async function readJsonBody(request: IncomingMessage): Promise<unknown> {
   for await (const chunk of request) {
     const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
     length += buffer.length
-    if (length > 10_000) throw new HttpError(413, 'request body is too large')
+    if (length > MAX_BODY_BYTES) throw new HttpError(413, 'request body is too large')
     chunks.push(buffer)
   }
 
@@ -301,6 +424,7 @@ async function readJsonBody(request: IncomingMessage): Promise<unknown> {
 function sendJson(response: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload)
   response.writeHead(status, {
+    ...SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
     'Cache-Control': 'no-store',
@@ -313,9 +437,10 @@ function sendFile(response: ServerResponse, path: string, contentType: string): 
   try {
     content = readFileSync(path)
   } catch {
-    throw new HttpError(500, `web asset missing: ${path}`)
+    throw new HttpError(500, 'web asset is unavailable')
   }
   response.writeHead(200, {
+    ...SECURITY_HEADERS,
     'Content-Type': contentType,
     'Content-Length': content.length,
     'Cache-Control': 'no-store',
@@ -337,11 +462,14 @@ function respondError(response: ServerResponse, error: unknown): void {
     return
   }
   if (error instanceof TraceValidationError) {
-    sendJson(response, 500, { error: `invalid trace: ${error.message}` })
+    console.error('[demo] trace validation failed:', error.message)
+    sendJson(response, 500, { error: 'the recorded trace is not valid' })
     return
   }
+
+  // Unexpected failures stay in the server log; the page gets a safe message.
   console.error('[demo] request failed:', error)
-  sendJson(response, 500, { error: error instanceof Error ? error.message : String(error) })
+  sendJson(response, 500, { error: 'the demo could not complete this run' })
 }
 
 function toWebPath(path: string): string {
