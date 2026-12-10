@@ -6,9 +6,17 @@ Checkout Replay is a local debugger for a checkout that retries after a payment 
 
 **TypeScript · Node.js 24+ · SQLite · Simulated payments**
 
-[Run the demo](#run-the-demo) · [Follow the incident](#the-timeout-that-kept-running) · [How replay works](#how-replay-works) · [Export a regression test](#keep-the-failure-as-a-test)
+**[Open the live demo →](https://checkout-replay.onrender.com/)**
 
-## Run the demo
+[Follow the incident](#the-timeout-that-kept-running) · [How replay works](#how-replay-works) · [Export a regression test](#keep-the-failure-as-a-test) · [Run locally](#run-locally)
+
+## Live demo
+
+Open **https://checkout-replay.onrender.com/** in your browser. No sign-in is needed, and the demo uses simulated payments only.
+
+Each visitor gets their own comparison, held in memory for the visit. The free instance sleeps after 15 minutes without traffic, so the first request can take up to a minute to wake it.
+
+## Run locally
 
 Run these commands from the repository root with Node.js 24+ and npm.
 
@@ -17,7 +25,7 @@ npm install
 npm run demo:web
 ```
 
-Open [http://127.0.0.1:4173](http://127.0.0.1:4173). The left panel pins the original checkout. The right panel shows what changes when you fork the timing or apply the fix. On first launch, the server creates the synthetic recording and test export under `.data/`.
+Then open `http://127.0.0.1:4173` in your browser. The left panel pins the original checkout. The right panel shows what changes when you fork the timing or apply the fix. On first launch, the server creates the synthetic recording and test export under `.data/`.
 
 The demo uses a loopback server, a local SQLite database, and simulated payments. It requires zero API keys. Set `DEMO_PORT` to use a different port. Run `npm run check` for the typecheck and test suite.
 
